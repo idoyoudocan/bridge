@@ -99,7 +99,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 NAME = "techseba-bridge"
 DEFAULT_PORT = 8765
 
@@ -116,6 +116,17 @@ EXIT_BIND_FAILED = 3
 EXIT_CODE_FILE_FAILED = 4
 
 TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+# Windows, learned on the first real PC (0.4.0, 2026-12-20): since the
+# app window starts this agent under pythonw.exe there is no console to
+# inherit, so Windows handed every console child (tailscale.exe, the
+# shell behind /command) a new black window that flashed open and shut.
+# Background helpers get CREATE_NO_WINDOW; their output is captured and
+# logged either way, so nothing the owner should see is hidden.
+CREATE_NO_WINDOW = 0x08000000
+
+
+def _no_window_flags(platform: str | None = None) -> int:
+    return CREATE_NO_WINDOW if (platform or sys.platform) == "win32" else 0
 LOOPBACK_IPS = {"127.0.0.1", "::1"}
 
 PAIRING_TTL_SECONDS = 10 * 60
@@ -2004,7 +2015,7 @@ $stdout.Flush()
                 [exe, "-NoProfile", "-NonInteractive",
                  "-ExecutionPolicy", "Bypass", "-File", path],
                 capture_output=True, timeout=20,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                creationflags=_no_window_flags())
         finally:
             try:
                 os.unlink(path)
@@ -4785,7 +4796,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             cwd = str(Path(cwd).expanduser())
         try:
             result = subprocess.run(command, shell=True, cwd=cwd,
-                                    capture_output=True, timeout=timeout)
+                                    capture_output=True, timeout=timeout,
+                                    creationflags=_no_window_flags())
         except subprocess.TimeoutExpired as error:
             self.agent.audit("command", self.peer, outcome="timeout",
                              command=command[:500], timeout=timeout)
@@ -4864,7 +4876,8 @@ def find_tailscale_ip() -> str | None:
     for exe in dict.fromkeys(candidates):
         try:
             result = subprocess.run([exe, "ip", "-4"], capture_output=True,
-                                    text=True, timeout=5)
+                                    text=True, timeout=5,
+                                    creationflags=_no_window_flags())
         except (OSError, subprocess.TimeoutExpired):
             continue
         for line in result.stdout.splitlines():

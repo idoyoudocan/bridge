@@ -154,10 +154,10 @@ class Case(unittest.TestCase):
 
 class TestVersionAndDefaults(Case):
     def test_version_and_version_file(self):
-        self.assertEqual(bridge.VERSION, "0.4.0")
+        self.assertEqual(bridge.VERSION, "0.4.1")
         version_file = Path(__file__).resolve().parent.parent / "VERSION"
-        self.assertEqual(version_file.read_text("utf-8"), "0.4.0\n")
-        self.assertEqual(self.r.json("GET", "/info")[2]["version"], "0.4.0")
+        self.assertEqual(version_file.read_text("utf-8"), "0.4.1\n")
+        self.assertEqual(self.r.json("GET", "/info")[2]["version"], "0.4.1")
 
     def test_default_permissions_and_capabilities_unchanged(self):
         info = self.r.json("GET", "/info")[2]
@@ -535,7 +535,7 @@ class TestControlStatusAndPairing(Case):
         self.assertTrue(result["ok"], result)
         self.assertIsNone(result["error"])
         data = result["data"]
-        self.assertEqual(data["version"], "0.4.0")
+        self.assertEqual(data["version"], "0.4.1")
         self.assertEqual(data["pid"], os.getpid())
         self.assertEqual((data["host"], data["port"]),
                          ("127.0.0.1", self.r.port))
@@ -893,7 +893,7 @@ class TestRuntimeFile(Case):
         self.assertEqual(json.loads(path.read_text("utf-8")), payload)
         self.assertEqual(set(payload), {"pid", "host", "port", "version",
                                         "started_at"})
-        self.assertEqual(payload["version"], "0.4.0")
+        self.assertEqual(payload["version"], "0.4.1")
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
@@ -943,7 +943,7 @@ class TestAgentProcessTheAppWay(unittest.TestCase):
                 self.assertEqual(runtime["pid"], proc.pid)
                 self.assertEqual((runtime["host"], runtime["port"]),
                                  ("127.0.0.1", port))
-                self.assertEqual(runtime["version"], "0.4.0")
+                self.assertEqual(runtime["version"], "0.4.1")
 
                 def ask(request_id, action, args=None):
                     (state_dir / "control-request.json").write_text(
@@ -987,7 +987,7 @@ class TestAgentProcessTheAppWay(unittest.TestCase):
             # app keeps holds no banner and no pairing code.
             self.assertFalse((state_dir / "runtime.json").exists())
             text = (root / "agent.log").read_text("utf-8")
-            self.assertIn(f"Techseba Bridge 0.4.0 listening on "
+            self.assertIn(f"Techseba Bridge 0.4.1 listening on "
                           f"http://127.0.0.1:{port}", text)
             self.assertNotIn("PAIRING CODE", text)
             self.assertNotIn(code, text)

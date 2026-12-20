@@ -97,13 +97,21 @@ except Exception:                      # pragma: no cover - no Tk installed
     tkfont = None
     ttk = None
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 NAME = "techseba-bridge"
 DEFAULT_PORT = 8765
 GITHUB_URL = "https://github.com/idoyoudocan/techseba-bridge"
 VERSION_URL = ("https://raw.githubusercontent.com/idoyoudocan/"
                "techseba-bridge/main/VERSION")
 TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+# Windows, learned on the first real PC (0.4.0, 2026-12-20): this window
+# runs under pythonw.exe, which has no console, so every console program
+# it starts (tailscale.exe for the 3-second status check, PowerShell for
+# a shortcut) was given a brand-new black console window by Windows --
+# opening and closing by itself, over and over.  CREATE_NO_WINDOW is how
+# a background helper stays background.  A literal, not
+# subprocess.CREATE_NO_WINDOW, so the flag is testable on Linux too.
+CREATE_NO_WINDOW = 0x08000000
 
 PERMISSIONS = ("screen", "input", "files", "commands")
 CONFIG_PERMISSION_KEYS = {
@@ -849,7 +857,9 @@ def find_tailscale_ip(run=subprocess.run, which=shutil.which,
     for exe in dict.fromkeys(candidates):
         try:
             result = run([exe, "ip", "-4"], capture_output=True, text=True,
-                         timeout=5)
+                         timeout=5,
+                         creationflags=CREATE_NO_WINDOW
+                         if platform == "win32" else 0)
         except (OSError, subprocess.TimeoutExpired):
             continue
         for line in (result.stdout or "").splitlines():
@@ -1465,7 +1475,7 @@ class BridgeController:
         options = {"stdin": subprocess.DEVNULL,
                    "cwd": str(script.parent), "close_fds": True}
         if self.platform == "win32":
-            options["creationflags"] = 0x08000000       # CREATE_NO_WINDOW
+            options["creationflags"] = CREATE_NO_WINDOW
         else:
             options["start_new_session"] = True
         with open(log_path, "a", encoding="utf-8") as log:
@@ -1675,7 +1685,8 @@ class BridgeController:
             result = self.run_fn(
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                  "-Command", script],
-                capture_output=True, text=True, timeout=30)
+                capture_output=True, text=True, timeout=30,
+                creationflags=CREATE_NO_WINDOW)
             made = result.returncode == 0 and paths[0].exists()
         except (OSError, subprocess.TimeoutExpired):
             made = False

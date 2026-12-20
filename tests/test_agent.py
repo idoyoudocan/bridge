@@ -957,5 +957,25 @@ class TestPngDecoder(unittest.TestCase):
         self.assertEqual(bridge.bgra_to_rgb(bgra), bytes(range(18)))
 
 
+class TestNoConsoleFlash(unittest.TestCase):
+    """0.4.0 on the first real Windows PC: black consoles flashing.
+
+    The app starts the agent under pythonw.exe, so any console child
+    without CREATE_NO_WINDOW gets a brand-new window from Windows.
+    """
+
+    def test_flags(self):
+        self.assertEqual(bridge._no_window_flags("win32"), 0x08000000)
+        self.assertEqual(bridge._no_window_flags("linux"), 0)
+
+    def test_every_background_child_asks_for_no_window(self):
+        # tailscale.exe at startup, the /command shell, UI Automation's
+        # PowerShell: the three subprocess.run sites in the agent, and
+        # every one of them must carry the flag.
+        source = Path(bridge.__file__).read_text("utf-8")
+        self.assertEqual(source.count("subprocess.run("), 3)
+        self.assertEqual(source.count("creationflags=_no_window_flags()"), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

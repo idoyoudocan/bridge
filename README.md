@@ -318,11 +318,16 @@ the four permission switches enforced in the agent, local control
 through the state folder instead of a new port, one icon, and the old
 terminal shortcuts gone. Honestly: the logic, the control channel, the
 permissions and both windows' behaviour are covered by the test suite
-(fake/mock backends, no display needed), and **the 0.4.0 window has
-not yet been tested on a real Windows PC**. Windows is where Tkinter,
-`pythonw.exe`, shortcut-making and the installer's own windows can
-still surprise us — the first real setup taught us that the hard way —
-so treat that first run as a test, and expect the fixes it teaches.
+(fake/mock backends, no display needed). That first real Windows run
+happened the same evening (2026-12-20): the owner installed it himself,
+pairing worked, and UI Automation answered for real (`source=uia`,
+Bengali and all) — so the 0.3.1 PowerShell fix is proven too. It also
+taught **0.4.1**: the window checks the state every 3 seconds by running
+`tailscale.exe`, and under `pythonw.exe` (no console of its own) Windows
+gave that console program a brand-new black window every time, opening
+and closing by itself. Every background child now gets
+`CREATE_NO_WINDOW` — the status check, shortcut PowerShell, the agent's
+own Tailscale lookup and the `/command` shell.
 See `docs/DESIGN.md`, `docs/PROTOCOL.md` and `docs/AI-GUIDE.md`.
 
 ## License

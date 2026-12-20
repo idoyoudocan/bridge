@@ -312,7 +312,7 @@ class TestHealthOverRealHttp(unittest.TestCase):
         port = self.serve(HEALTH_OK)
         kind, data = app.fetch_health("127.0.0.1", port)
         self.assertEqual(kind, "ok")
-        self.assertEqual(data["version"], "0.4.0")
+        self.assertEqual(data["version"], "0.4.0")  # the fixture above
 
         port = self.serve({"name": "some-other-app"})
         self.assertEqual(app.fetch_health("127.0.0.1", port)[0], "other")
@@ -647,6 +647,38 @@ class TestTailscaleAndUninstall(AppCase):
                                   platform="linux"), "100.90.1.2")
         self.assertTrue(app.is_tailscale_ip("100.64.0.1"))
         self.assertFalse(app.is_tailscale_ip("8.8.8.8"))
+
+    def test_windows_status_check_flashes_no_console(self):
+        # First real Windows PC, 0.4.0: the window checks the state every
+        # 3 seconds, each check ran tailscale.exe, and under pythonw.exe
+        # Windows gave that console program a new black window every time
+        # -- opening and closing by itself, over and over.
+        calls = []
+
+        def run(*a, **k):
+            calls.append(k)
+            return SimpleNamespace(stdout="100.90.1.2\n")
+
+        self.assertEqual(
+            app.find_tailscale_ip(run=run, which=lambda n: "tailscale.exe",
+                                  platform="win32"), "100.90.1.2")
+        self.assertEqual(calls[0]["creationflags"], 0x08000000)
+        calls.clear()
+        app.find_tailscale_ip(run=run, which=lambda n: "/usr/bin/t",
+                              platform="linux")
+        self.assertEqual(calls[0]["creationflags"], 0)
+
+    def test_windows_shortcut_powershell_flashes_no_console(self):
+        calls = []
+        startup = self.root / "Startup"
+        with mock.patch.object(app, "windows_startup_dir",
+                               lambda: startup):
+            controller = self.controller(
+                platform="win32",
+                run_fn=lambda *a, **k: calls.append(k)
+                or SimpleNamespace(returncode=1))
+            controller.set_autostart(True)
+        self.assertEqual(calls[0]["creationflags"], 0x08000000)
 
     def test_uninstaller_found_and_opened_visibly(self):
         controller = self.controller()
