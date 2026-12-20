@@ -370,7 +370,7 @@ Write-Host ''
 $record = $null
 $recordPath = Join-Path $InstallDir 'install.json'
 if (Test-Path $recordPath) {
-    try { $record = Get-Content $recordPath -Raw | ConvertFrom-Json } catch { }
+    try { $record = Get-Content $recordPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
     if ($record -and $record.port) { $Port = [int]$record.port }
 }
 Write-Host "    Port from the install record: $Port"
@@ -474,7 +474,7 @@ function Get-OurProcesses([string]$FileName) {
         $runtimePath = Join-Path $StateDir 'runtime.json'
         if (Test-Path $runtimePath) {
             try {
-                $runtime = Get-Content $runtimePath -Raw | ConvertFrom-Json
+                $runtime = Get-Content $runtimePath -Raw -Encoding UTF8 | ConvertFrom-Json
                 foreach ($key in 'pid', 'agent_pid') {
                     $value = $runtime.$key
                     if ($value -and [int]$value -gt 1) {

@@ -328,6 +328,22 @@ gave that console program a brand-new black window every time, opening
 and closing by itself. Every background child now gets
 `CREATE_NO_WINDOW` — the status check, shortcut PowerShell, the agent's
 own Tailscale lookup and the `/command` shell.
+
+The same PC taught **0.4.2** later that evening, and it is worth saying
+plainly because the switches are the owner's main control: none of them
+worked on Windows. Windows PowerShell 5.1's `Set-Content -Encoding
+UTF8` writes a byte-order mark, so the installer's own `config.json`
+and `install.json` carried a BOM that Python's `json.loads` refuses —
+the agent silently ignored the owner's chosen commands, name and port
+at startup, and every permission switch and settings save then failed
+with "config.json is not valid JSON" (the audit log said exactly that).
+0.4.2 fixes both ends: the installer writes UTF-8 without a BOM, and
+the agent, window and client read JSON as `utf-8-sig`, so an existing
+BOM file is read correctly and heals itself on the first save — pairing
+and settings are kept. The `.ps1` scripts keep their own BOM on
+purpose; without it PowerShell 5.1 would mangle their Bengali. Linux
+was never affected. Regression tests reproduce the exact real-PC file;
+the fix itself still needs its first run on that PC to be called proven.
 See `docs/DESIGN.md`, `docs/PROTOCOL.md` and `docs/AI-GUIDE.md`.
 
 ## License

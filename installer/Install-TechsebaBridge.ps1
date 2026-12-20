@@ -142,6 +142,25 @@ function Write-Step([string]$Text) {
 }
 function Write-Note([string]$Text) { Write-Host "    $Text" }
 
+function Write-Utf8NoBom([string]$Path, [string]$Text) {
+    # UTF-8 WITHOUT a BOM, learned on the first real Windows PC (0.4.2).
+    # Windows PowerShell 5.1's "Set-Content -Encoding UTF8" always writes
+    # a byte-order mark, and Python's json.loads refuses a BOM
+    # ("Unexpected UTF-8 BOM") - so the config.json this installer wrote
+    # was silently ignored by the agent at startup (the owner's chosen
+    # commands, name and port lost) and every permission switch then
+    # failed with "config.json is not valid JSON".  The Python side now
+    # reads utf-8-sig too, so an old BOM file heals itself; nothing new
+    # is written with one.  (This .ps1 file itself KEEPS its BOM on
+    # purpose: PowerShell 5.1 reads a BOM-less script as the legacy code
+    # page, and the Bengali windows would break.  Scripts want the BOM;
+    # JSON must never have it.)  Reads here say -Encoding UTF8 for the
+    # same reason: a BOM-less config with Bengali names must not be read
+    # back as the legacy code page.
+    [System.IO.File]::WriteAllText($Path, $Text,
+        (New-Object System.Text.UTF8Encoding($false)))
+}
+
 function Test-Admin {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
@@ -1322,7 +1341,7 @@ function Publish-Setup($Setup) {
     $config = @{}
     if (Test-Path $configPath) {
         try {
-            (Get-Content $configPath -Raw | ConvertFrom-Json).PSObject.Properties |
+            (Get-Content $configPath -Raw -Encoding UTF8 | ConvertFrom-Json).PSObject.Properties |
                 ForEach-Object { $config[$_.Name] = $_.Value }
         } catch { Write-Note 'Old config.json could not be read; writing a fresh one.' }
     }
@@ -1336,7 +1355,7 @@ function Publish-Setup($Setup) {
         # Left blank this time means blank: windows say "your AI assistant".
         $config.Remove('assistant_name')
     }
-    $config | ConvertTo-Json | Set-Content -Path $configPath -Encoding UTF8
+    Write-Utf8NoBom $configPath (($config | ConvertTo-Json) + "`n")
     Write-Note "Config: $configPath (port $Port)"
 
     Write-Step "One shortcut: the Techseba Bridge app (port $Port)"
@@ -1383,7 +1402,7 @@ function Publish-Setup($Setup) {
     }
 
     # What we did, so Uninstall can undo exactly that.  No secrets in here.
-    @{
+    $installRecord = @{
         installed_at   = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
         port           = [int]$Port
         device_name    = $choices.DeviceName
@@ -1399,8 +1418,9 @@ function Publish-Setup($Setup) {
         # One window, not four PowerShell shortcuts (v0.4.0 onwards).
         app            = 'techseba_bridge_app.py'
         app_python     = $script:AppPython
-    } | ConvertTo-Json -Depth 4 |
-        Set-Content -Path (Join-Path $InstallDir 'install.json') -Encoding UTF8
+    }
+    Write-Utf8NoBom (Join-Path $InstallDir 'install.json') `
+        (($installRecord | ConvertTo-Json -Depth 4) + "`n")
 }
 
 function Start-BridgeAndProveIt([string]$Ip) {
@@ -1449,7 +1469,7 @@ function Start-BridgeAndProveIt([string]$Ip) {
         while (((Get-Date) - $started).TotalSeconds -lt 35) {
             if (-not $code -and (Test-Path $codeFile)) {
                 try {
-                    $read = (Get-Content $codeFile -Raw -ErrorAction Stop).Trim()
+                    $read = (Get-Content $codeFile -Raw -Encoding UTF8 -ErrorAction Stop).Trim()
                     if ($read -match '^[A-Za-z2-9]{4}-[A-Za-z2-9]{4}$') { $code = $read.ToUpper() }
                 } catch { }      # half-written for an instant; look again
             }
@@ -1673,7 +1693,7 @@ Copy-Item $agentSource (Join-Path $InstallDir 'techseba_bridge_agent.py') -Force
 # looks.  The control script stays for anyone who wants a terminal; no
 # shortcut points at it any more.
 Copy-Item $appSource (Join-Path $InstallDir 'techseba_bridge_app.py') -Force
-Set-Content -Path (Join-Path $InstallDir 'python-path.txt') -Value $python -Encoding UTF8
+Write-Utf8NoBom (Join-Path $InstallDir 'python-path.txt') ($python + "`n")
 # An earlier .exe install's agent would still be the one the control
 # script prefers, a version behind the app's.  Ours by name, so it goes.
 $oldExe = Join-Path $InstallDir 'techseba-bridge-agent.exe'

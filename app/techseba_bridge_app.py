@@ -97,7 +97,7 @@ except Exception:                      # pragma: no cover - no Tk installed
     tkfont = None
     ttk = None
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 NAME = "techseba-bridge"
 DEFAULT_PORT = 8765
 GITHUB_URL = "https://github.com/idoyoudocan/techseba-bridge"
@@ -722,9 +722,15 @@ def default_state_dir(platform: str | None = None) -> Path:
 
 
 def read_json(path: Path) -> dict:
-    """A JSON object from *path*, or {} -- a window must not die on a file."""
+    """A JSON object from *path*, or {} -- a window must not die on a file.
+
+    utf-8-sig (0.4.2): the Windows installer used to write config.json
+    and install.json with a BOM (PowerShell 5.1 Set-Content -Encoding
+    UTF8), which json.loads refuses -- the window then saw no settings
+    at all.  A plain file reads exactly as before.
+    """
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -761,7 +767,7 @@ def update_config(state_dir: Path, changes: dict, remove=()) -> dict:
     config = {}
     if path.exists():
         try:
-            config = json.loads(path.read_text(encoding="utf-8"))
+            config = json.loads(path.read_text(encoding="utf-8-sig"))
         except ValueError as error:
             raise ValueError(
                 f"config.json cannot be read as JSON, so it was left "
@@ -908,7 +914,7 @@ def fetch_health(host: str, port: int, timeout: float = 1.5):
     if response.status != 200:
         return "other", None
     try:
-        data = json.loads(body.decode("utf-8", "replace"))
+        data = json.loads(body.decode("utf-8-sig", "replace"))
     except ValueError:
         return "other", None
     if not isinstance(data, dict) or data.get("name") != NAME:
@@ -998,7 +1004,7 @@ def read_audit(state_dir: Path, limit: int = 120) -> list:
     """The newest audit entries first; broken lines are skipped, not fatal."""
     path = Path(state_dir) / "audit.jsonl"
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
         return []
     entries = []

@@ -88,7 +88,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 DEFAULT_PORT = 8765
 DEFAULT_TAILNET_PROXY_PORT = 3130
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
@@ -118,7 +118,7 @@ def load_profiles() -> dict:
     if not path.exists():
         return {"default": None, "devices": {}}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         raise BridgeError(f"Cannot read profiles file {path}: {exc}") from exc
     data.setdefault("default", None)
@@ -426,7 +426,7 @@ class Client:
         if status >= 400:
             message = ""
             try:
-                payload = json.loads(data.decode("utf-8", "replace"))
+                payload = json.loads(data.decode("utf-8-sig", "replace"))
                 message = str(payload.get("error", ""))
                 # Keep the useful rest: a 409 from /ui/click carries the
                 # elements that matched, and that list is exactly what
@@ -488,7 +488,7 @@ class Client:
 
 def _decode_json(data: bytes, path: str):
     try:
-        return json.loads(data.decode("utf-8"))
+        return json.loads(data.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise BridgeError(f"The PC answered {path} with something that is "
                           f"not JSON ({len(data)} bytes). Is something else "
@@ -561,7 +561,7 @@ def load_sidecar(value: str) -> dict:
             "shot.png.json beside the image), then use --from-image shot.png."
         )
     try:
-        meta = json.loads(candidate.read_text(encoding="utf-8"))
+        meta = json.loads(candidate.read_text(encoding="utf-8-sig"))
         for key in ("screen_width", "screen_height", "image_width",
                     "image_height"):
             meta[key] = int(meta[key])
@@ -1071,7 +1071,7 @@ def _hashes_path() -> Path:
 
 def _remembered_hash(key: str) -> str | None:
     try:
-        return json.loads(_hashes_path().read_text(encoding="utf-8")).get(key)
+        return json.loads(_hashes_path().read_text(encoding="utf-8-sig")).get(key)
     except (OSError, json.JSONDecodeError, AttributeError):
         return None
 
@@ -1082,7 +1082,7 @@ def _remember_hash(key: str, value: str | None) -> None:
     try:
         path = _hashes_path()
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
             if not isinstance(data, dict):
                 data = {}
         except (OSError, json.JSONDecodeError):
@@ -1219,13 +1219,15 @@ def cmd_batch(args) -> int:
     elif args.file and args.file != "-":
         path = Path(args.file).expanduser()
         try:
-            raw, where = path.read_text(encoding="utf-8"), str(path)
+            raw, where = path.read_text(encoding="utf-8-sig"), str(path)
         except OSError as exc:
             raise BridgeError(f"Cannot read batch file {path}: {exc}") from exc
     else:
         raw, where = sys.stdin.read(), "stdin"
     try:
-        payload = json.loads(raw)
+        # A BOM can ride in on stdin/--json too (0.4.2); files are read
+        # utf-8-sig above.
+        payload = json.loads(raw.removeprefix("\ufeff"))
     except json.JSONDecodeError as exc:
         raise BridgeError(
             f"Batch from {where} is not JSON ({exc}). Expected a list like "

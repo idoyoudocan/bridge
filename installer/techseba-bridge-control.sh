@@ -43,7 +43,7 @@ saved_setting() {   # $1 key -> install.json first, then config.json
 import json, pathlib, sys
 for name in sys.argv[2:]:
     try:
-        value = json.loads(pathlib.Path(name).read_text(encoding="utf-8"))[sys.argv[1]]
+        value = json.loads(pathlib.Path(name).read_text(encoding="utf-8-sig"))[sys.argv[1]]
     except Exception:
         continue
     if value:

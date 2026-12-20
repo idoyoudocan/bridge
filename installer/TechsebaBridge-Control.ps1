@@ -175,7 +175,7 @@ function Get-AssistantLabel {
     try {
         $configPath = Join-Path $StateDir 'config.json'
         if (Test-Path $configPath) {
-            $config = Get-Content $configPath -Raw | ConvertFrom-Json
+            $config = Get-Content $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($config.assistant_name) { return [string]$config.assistant_name }
         }
     } catch { }
@@ -251,7 +251,7 @@ function Find-AgentCommand {
 
     $candidates = @()
     $saved = Join-Path $InstallDir 'python-path.txt'
-    if (Test-Path $saved) { $candidates += (Get-Content $saved -Raw).Trim() }
+    if (Test-Path $saved) { $candidates += (Get-Content $saved -Raw -Encoding UTF8).Trim() }
     foreach ($version in '313', '312', '311', '310') {
         $candidates += Join-Path $env:LOCALAPPDATA "Programs\Python\Python$version\python.exe"
         $candidates += Join-Path $env:ProgramFiles "Python$version\python.exe"
@@ -277,7 +277,7 @@ function Find-AgentCommand {
 
 if ($Action -eq 'Pause') {
     New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
-    Set-Content -Path $PausedFile -Value 'Paused by the owner. Delete this file, or use Resume, to allow access again.' -Encoding UTF8
+    Set-Content -Path $PausedFile -Value 'Paused by the owner. Delete this file, or use Resume, to allow access again.' -Encoding ASCII
     Show-BridgeWindow 'বন্ধ করা হয়েছে' `
         ("$(Get-AssistantLabel) এখন স্ক্রিন দেখতে, ক্লিক করতে, লিখতে বা ফাইল খুলতে পারবে না।`n`n" +
          "আবার চালু করতে Techseba Bridge app খুলুন।`n`n" +

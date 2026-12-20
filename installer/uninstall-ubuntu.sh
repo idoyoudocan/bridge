@@ -54,7 +54,7 @@ record() {   # $1 dotted key -> value from install.json, or nothing
 import json, os, pathlib
 try:
     data = json.loads((pathlib.Path(os.environ["INSTALL_DIR"]) / "install.json")
-                      .read_text(encoding="utf-8"))
+                      .read_text(encoding="utf-8-sig"))
 except Exception:
     raise SystemExit
 for part in os.environ["KEY"].split("."):
@@ -85,7 +85,7 @@ runtime_agent_pid() {
 import json, os, pathlib
 try:
     data = json.loads((pathlib.Path(os.environ["STATE_DIR"]) / "runtime.json")
-                      .read_text(encoding="utf-8"))
+                      .read_text(encoding="utf-8-sig"))
 except Exception:
     raise SystemExit
 for key in ("pid", "agent_pid"):

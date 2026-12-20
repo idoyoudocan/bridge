@@ -99,7 +99,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 NAME = "techseba-bridge"
 DEFAULT_PORT = 8765
 
@@ -2021,7 +2021,7 @@ $stdout.Flush()
                 os.unlink(path)
             except OSError:
                 pass
-        output = result.stdout.decode("utf-8", errors="replace").strip()
+        output = result.stdout.decode("utf-8-sig", errors="replace").strip()
         # ConvertTo-Json -Compress is one line; take the last JSON-looking
         # one in case a profile or a warning said something first.
         lines = [line for line in output.splitlines()
@@ -2939,8 +2939,16 @@ class Agent:
     # -- files on disk -----------------------------------------------------
     @staticmethod
     def _read_json(path: Path) -> dict:
+        # utf-8-sig, not utf-8 (0.4.2, the first real Windows PC): Windows
+        # PowerShell 5.1's Set-Content -Encoding UTF8 writes a BOM, and
+        # json.loads on a BOM raises "Unexpected UTF-8 BOM" -- so the
+        # installer's own config.json was silently ignored at startup
+        # (the owner's chosen commands/name/port lost) and every switch
+        # then failed with "config.json is not valid JSON".  utf-8-sig
+        # reads a BOM file and a plain one exactly alike; writing stays
+        # plain utf-8, so the first save heals an old file.
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
             return data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             return {}
@@ -2965,7 +2973,7 @@ class Agent:
         """
         path = self.state_dir / "config.json"
         try:
-            raw = path.read_text(encoding="utf-8")
+            raw = path.read_text(encoding="utf-8-sig")
         except FileNotFoundError:
             config = {}
         except (OSError, UnicodeDecodeError) as error:
@@ -3084,7 +3092,7 @@ class Agent:
 
     def recent_log(self, lines: int) -> list[dict]:
         try:
-            raw = self.audit_path.read_text(encoding="utf-8").splitlines()
+            raw = self.audit_path.read_text(encoding="utf-8-sig").splitlines()
         except OSError:
             return []
         entries = []
@@ -3728,7 +3736,7 @@ class Agent:
             self._audit_control_error(None, message)
             return self._control_result(None, False, message), None
         try:
-            request = json.loads(raw.decode("utf-8"))
+            request = json.loads(raw.decode("utf-8-sig"))
         except ValueError:
             message = "the control request is not valid JSON"
             self._audit_control_error(None, message)
@@ -4103,7 +4111,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return {}
         raw = self.rfile.read(length)
         try:
-            data = json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8-sig"))
         except (ValueError, UnicodeDecodeError):
             raise ApiError(400, "body must be UTF-8 JSON")
         if not isinstance(data, dict):

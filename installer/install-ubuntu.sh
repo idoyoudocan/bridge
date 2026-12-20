@@ -651,7 +651,7 @@ firewall() {
     old_port="$(python3 - "$INSTALL_DIR/install.json" <<'PY' 2>/dev/null
 import json, pathlib, sys
 try:
-    print(int(json.loads(pathlib.Path(sys.argv[1]).read_text())["port"]))
+    print(int(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig"))["port"]))
 except Exception:
     pass
 PY
@@ -1126,7 +1126,7 @@ STATE_DIR="$STATE_DIR" python3 <<'PY'
 import json, os, pathlib
 path = pathlib.Path(os.environ["STATE_DIR"]) / "config.json"
 try:
-    config = json.loads(path.read_text(encoding="utf-8"))
+    config = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(config, dict):
         config = {}
 except Exception:
