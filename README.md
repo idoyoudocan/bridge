@@ -197,9 +197,15 @@ uninstaller, and no PC-password box at all.
 0.3.0 adds the token-efficient protocol above (observe, ui, click by
 name, wait, batch, region/preview screenshots). Honestly, what is and
 is not proven: the protocol, agent and client are tested end-to-end
-against fake/mock backends, but **0.3.0's Windows UI Automation part
-has not run on a real PC yet** — how complete a real tree is, app by
-app, only a real desktop can say — and **the Ubuntu side has not run
+against fake/mock backends. The first real Windows PC then caught a
+real bug the same day (2026-12-20): UI Automation never ran, because
+`powershell.exe -Command -` reads stdin like an interactive prompt and
+quietly drops multi-line blocks, exiting 0 with no output — the Win32
+fallback answered instead and said so. **0.3.1** runs the script from a
+temporary .ps1 with `-File`, so the whole script is parsed as one
+script and real errors surface; **that fix still needs its first run on
+the real PC to be proven**, and how complete a real tree is, app by
+app, only a real desktop can say. **The Ubuntu side has not run
 on a real machine at all yet**, installer included. A full clean
 second-PC test is still owed too. See `docs/DESIGN.md`,
 `docs/PROTOCOL.md` and `docs/AI-GUIDE.md`.

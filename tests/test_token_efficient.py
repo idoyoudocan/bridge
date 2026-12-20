@@ -697,7 +697,7 @@ class TestAuthPausedAndInfo(Case):
 
     def test_info_capabilities_and_version(self):
         info = self.r.json("GET", "/info")[2]
-        self.assertEqual(info["version"], "0.3.0")
+        self.assertEqual(info["version"], "0.3.1")
         for capability in ("screenshot", "mouse", "keyboard", "open", "ui",
                            "text", "observe", "wait", "screen-changes",
                            "actions", "ui-click", "files"):
@@ -812,8 +812,47 @@ class TestWindowsScript(unittest.TestCase):
         self.assertNotIn("EncodedCommand", source.split("UIA_SCRIPT")[1]
                          .split("CHROMIUM_APPS")[0].replace(
                              "no -EncodedCommand", ""))
-        self.assertIn('"-Command", "-"', source)    # stdin, nothing in argv
+        # Never "-Command -" on stdin: on the first real PC powershell.exe
+        # read it like an interactive prompt, quietly dropped the
+        # multi-line blocks and exited 0 with no output (0.3.0 bug).
+        self.assertNotIn('"-Command", "-"', source)
+        self.assertIn('"-ExecutionPolicy", "Bypass", "-File", path', source)
+        self.assertIn("utf-8-sig", source)   # PS 5.1 needs the BOM
         self.assertIn('replace("\\n", "\\r\\n")', source)
+
+    def test_uia_runs_a_temporary_ps1_file_and_deletes_it(self):
+        backend = bridge.WindowsBackend.__new__(bridge.WindowsBackend)
+        backend._powershell = lambda: "powershell.exe"
+        backend.user32 = types.SimpleNamespace(GetForegroundWindow=lambda: 0)
+        seen = {}
+
+        def fake_run(argv, capture_output=True, timeout=None,
+                     creationflags=0):
+            seen["argv"] = argv
+            path = Path(argv[-1])
+            seen["path"] = path
+            seen["bytes"] = path.read_bytes()
+            return types.SimpleNamespace(
+                returncode=0, stderr=b"",
+                stdout=b'{"source":"uia","capped":false,"windows":'
+                       b'[{"title":"T","app":"a","rect":[0,0,10,10],'
+                       b'"active":true,"elements":[]}]}')
+
+        original = bridge.subprocess.run
+        bridge.subprocess.run = fake_run
+        try:
+            tree = backend._uia_tree("active", 600)
+        finally:
+            bridge.subprocess.run = original
+        self.assertEqual(tree["source"], "uia")
+        self.assertEqual(tree["windows"][0]["title"], "T")
+        self.assertIn("-File", seen["argv"])
+        self.assertNotIn("-", seen["argv"][1:])
+        self.assertTrue(seen["bytes"].startswith(b"\xef\xbb\xbf"))
+        text = seen["bytes"].decode("utf-8-sig")
+        self.assertIn("function Convert-Element", text)
+        self.assertIn("$Scope = 'active'", text)
+        self.assertFalse(seen["path"].exists())   # cleaned up, always
 
     def test_win32_role_map_and_rect_layout(self):
         self.assertEqual(bridge.WindowsBackend.WIN32_ROLES["edit"], "edit")

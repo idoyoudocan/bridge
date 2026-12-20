@@ -145,7 +145,7 @@ class TestCodeFileAndHealth(unittest.TestCase):
             self.assertEqual(set(health),
                              {"name", "version", "paired", "pairing_open"})
             self.assertEqual(health["name"], "techseba-bridge")
-            self.assertEqual(health["version"], "0.3.0")
+            self.assertEqual(health["version"], "0.3.1")
             self.assertIs(health["paired"], False)
             self.assertIs(health["pairing_open"], True)
 
@@ -271,7 +271,7 @@ class TestBannerAndNames(unittest.TestCase):
         self.assertIn("TECHSEBA BRIDGE", text)
         self.assertIn("Techseba", text)
         self.assertIn("Md Imran Hossain", text)
-        self.assertIn("0.3.0", text)
+        self.assertIn("0.3.1", text)
         self.assertIn("your AI assistant", text)
         self.assertIn("আপনার AI সহকারী", text)
         self.assertNotRegex(text, r"\bIdo\b")
@@ -327,7 +327,7 @@ class TestBannerAndNames(unittest.TestCase):
             ["--code-file", "somewhere/code.txt", "--plain-console"])
         self.assertEqual(str(args.code_file), "somewhere/code.txt")
         self.assertTrue(args.plain_console)
-        self.assertEqual(agent_mod.VERSION, "0.3.0")
+        self.assertEqual(agent_mod.VERSION, "0.3.1")
         self.assertEqual(agent_mod.EXIT_BIND_FAILED, 3)
 
 

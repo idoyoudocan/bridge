@@ -88,7 +88,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 DEFAULT_PORT = 8765
 DEFAULT_TAILNET_PROXY_PORT = 3130
 TAILNET = ipaddress.ip_network("100.64.0.0/10")

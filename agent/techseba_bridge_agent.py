@@ -86,7 +86,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 NAME = "techseba-bridge"
 DEFAULT_PORT = 8765
 
@@ -1633,10 +1633,11 @@ class WindowsBackend(Backend):
     # UI Automation is part of Windows, and so is PowerShell 5.1 with the
     # .NET UIAutomationClient assembly -- so this needs no package, no pip
     # install and no compiled helper, which is the only reason it can be in
-    # this project at all.  The script below is fed to powershell.exe on
-    # stdin (``-Command -``): no temporary .ps1 for the execution policy to
-    # argue about, no -EncodedCommand (which is exactly what malware looks
-    # like, and antivirus is right to dislike it), and nothing in argv.
+    # this project at all.  The script below is written to a temporary
+    # .ps1 and run with ``-File`` (see _uia_tree for why stdin cannot be
+    # trusted with it): no -EncodedCommand (which is exactly what malware
+    # looks like, and antivirus is right to dislike it), a plain readable
+    # file while it runs, and nothing of the script in argv.
     # The three values prepended to it are an enum and two integers this
     # code validated, never client text.
     #
@@ -1887,13 +1888,35 @@ $stdout.Flush()
         # other two are integers.  No client text is ever interpolated.
         script = (f"$Scope = '{scope}'\n$Limit = {int(limit)}\n"
                   f"$ForegroundHwnd = {hwnd}\n" + self.UIA_SCRIPT)
-        result = subprocess.run(
-            [exe, "-NoProfile", "-NonInteractive", "-Command", "-"],
-            # CRLF, not LF: PowerShell reading statements from stdin
-            # silently drops multi-line blocks separated by LF alone.
-            input=script.replace("\n", "\r\n").encode("utf-8"),
-            capture_output=True, timeout=20,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        # A temporary .ps1 and -File, never "-Command -" on stdin.
+        # Learned on the first real Windows PC (0.3.0, 2026-12-20):
+        # powershell.exe reading stdin behaves like an interactive prompt,
+        # one statement at a time, and multi-line blocks whose end it does
+        # not detect are quietly ignored -- it exited 0, said nothing, and
+        # UI Automation never ran at all.  -File parses the whole script
+        # as one script, and a real error comes back on stderr with a
+        # non-zero exit instead of silence.  "-ExecutionPolicy Bypass"
+        # applies to this one child process only; it changes no setting
+        # on the PC.  UTF-8 with BOM, because Windows PowerShell 5.1 reads
+        # a BOM-less .ps1 as the legacy code page.  The file holds only
+        # this fixed script plus the validated values above, and is
+        # deleted as soon as the call returns.
+        handle, path = tempfile.mkstemp(prefix="techseba-bridge-uia-",
+                                        suffix=".ps1")
+        try:
+            with os.fdopen(handle, "wb") as file:
+                file.write(script.replace("\n", "\r\n")
+                           .encode("utf-8-sig"))
+            result = subprocess.run(
+                [exe, "-NoProfile", "-NonInteractive",
+                 "-ExecutionPolicy", "Bypass", "-File", path],
+                capture_output=True, timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
         output = result.stdout.decode("utf-8", errors="replace").strip()
         # ConvertTo-Json -Compress is one line; take the last JSON-looking
         # one in case a profile or a warning said something first.
@@ -1901,8 +1924,11 @@ $stdout.Flush()
                  if line.strip().startswith("{")]
         if result.returncode != 0 or not lines:
             detail = _decode_output(result.stderr).strip().splitlines()
+            if not detail and output:
+                detail = output.splitlines()
             raise RuntimeError(detail[0][:200] if detail else
-                               f"powershell exited {result.returncode}")
+                               f"powershell exited {result.returncode} "
+                               "with no output")
         tree = json.loads(lines[-1])
         if not isinstance(tree, dict):
             raise RuntimeError("UI Automation answered something unexpected")
