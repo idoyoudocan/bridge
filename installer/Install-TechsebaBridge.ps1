@@ -5,7 +5,7 @@
 .DESCRIPTION
     For the owner of this PC.  Double-click Install.bat, fill in ONE form
     (PC name, your AI assistant's name if you like, Windows username,
-    Windows password, a few clear choices), press "Set up", sign in to
+    a few clear choices - no password anywhere), press "Set up", sign in to
     Tailscale in Tailscale's own window, and give the pairing code to your
     AI assistant.  That is the whole job.
 
@@ -40,16 +40,20 @@
       Anything less is a plain Bengali error window with a way to try again.
       There is no final window without a real code in it.
 
-    About the password, honestly
-    -----------------------------
-    The bridge runs inside your already signed-in Windows session, so remote
-    access itself never needs your Windows password.  In this form it has
-    exactly one job: to prove, on this PC only, that the person turning on
-    remote access is really you (Windows' own ValidateCredentials against
-    this machine).  It is then cleared from memory.  It is NEVER written to
-    a file, the registry, a log or the config, never sent to your assistant,
-    and auto-login is never set up.  Accounts with only a PIN, a Microsoft
-    account, or no password use the explicit consent checkbox instead.
+    No password, on purpose
+    -----------------------
+    There is no PC password box in this form, and that is deliberate.  The
+    bridge runs inside your already signed-in Windows session, so remote
+    access never needed your Windows password.  An earlier version asked
+    for it only as proof the owner was sitting at the PC - and on the very
+    first real setup Windows rejected the owner's CORRECT password (PIN /
+    Microsoft accounts do that), while leaving it out worked.  So the box
+    is gone, at the owner's word.  Nothing got weaker: the real locks were
+    always your own Tailscale network (this PC is never on the public
+    internet) plus the one-time pairing code, then a 256-bit token - and
+    the explicit "I own this PC" consent box, which setup will not pass
+    without.  If Windows itself needs permission (the firewall rule), it
+    asks in Windows' own window; this installer never sees a password.
 
     Tailscale sign-in happens only in Tailscale's own window - this installer
     never asks for, sees or could use your Tailscale password.
@@ -520,37 +524,6 @@ if ($FirewallOnly) {
 }
 
 # --------------------------------------------------------------------------
-# Owner check: the password's one and only job
-# --------------------------------------------------------------------------
-
-function Test-OwnerPassword([string]$UserName, [string]$Password) {
-    <#
-        Ask Windows itself, on this machine, whether these credentials are
-        real.  Returns $true / $false, or $null when Windows cannot answer
-        this way at all (then the consent-checkbox path is offered).
-        The caller clears $Password immediately afterwards; nothing here
-        stores, logs or sends it.
-    #>
-    try {
-        Add-Type -AssemblyName System.DirectoryServices.AccountManagement
-    } catch {
-        return $null
-    }
-    $name = $UserName.Trim()
-    if ($name -like '*\*') { $name = ($name -split '\\')[-1] }
-    $context = $null
-    try {
-        $context = New-Object System.DirectoryServices.AccountManagement.PrincipalContext(
-            [System.DirectoryServices.AccountManagement.ContextType]::Machine)
-        return [bool]$context.ValidateCredentials($name, $Password)
-    } catch {
-        return $null
-    } finally {
-        if ($context) { $context.Dispose() }
-    }
-}
-
-# --------------------------------------------------------------------------
 # Step 1: the one form.  Fixed band, fixed steps, cards that scroll, and
 # the buttons always in sight at the bottom - on a small laptop too.
 # --------------------------------------------------------------------------
@@ -663,7 +636,7 @@ function Show-SetupForm {
 
     # ---- card: what this is ------------------------------------------------
     Add-Card 'এই একটা ফর্মই সব' `
-        'VNC, SSH key, proxy — কিছুই হাতে সাজাতে হবে না। সেটআপ বোতামে চাপ দিলে বাকি সব নিজে নিজে হবে; শুধু Tailscale-এর নিজের জানালায় নিজের অ্যাকাউন্টে লগইন করতে হবে। ওই পাসওয়ার্ড আমরা নিই না, নিতেও পারি না।'
+        'VNC, SSH key, proxy — কিছুই হাতে সাজাতে হবে না। সেটআপ বোতামে চাপ দিলে বাকি সব নিজে নিজে হবে; শুধু Tailscale-এর নিজের জানালায় নিজের অ্যাকাউন্টে লগইন করতে হবে। ওই পাসওয়ার্ড আমরা নিই না, নিতেও পারি না। এই ফর্মে PC-র পাসওয়ার্ডের ঘরও নেই — আসল তালা আপনার নিজের Tailscale আর একবারের pairing code।'
     End-Card
 
     # ---- card: this PC, and who it is for ----------------------------------
@@ -697,31 +670,6 @@ function Show-SetupForm {
     })
     $ui.CardY += 6
     [void](Add-CardText 'নাম দিলে জানালা আর Copy করা লেখায় সেই নামটাই থাকবে। খালি রাখলে সব জায়গায় "আপনার AI সহকারী" লেখা থাকবে।' 9.5 -Muted -Gap 10)
-    End-Card
-
-    # ---- card: proving you are the owner -----------------------------------
-    Add-Card 'আপনিই মালিক — সেটা যাচাই'
-    $txtPassword = Add-Field 'Windows password' '' 482
-    $txtPassword.UseSystemPasswordChar = $true
-    $btnShow = New-BridgeButton 'দেখাও / Show' -Size 10.5
-    $btnShow.Location = New-Object System.Drawing.Point(516, ($ui.CardY - 34))
-    $btnShow.Size = New-Object System.Drawing.Size(136, 34)
-    $btnShow.Add_Click({
-        $txtPassword.UseSystemPasswordChar = -not $txtPassword.UseSystemPasswordChar
-        if ($txtPassword.UseSystemPasswordChar) { $btnShow.Text = 'দেখাও / Show' }
-        else { $btnShow.Text = 'লুকাও / Hide' }
-    })
-    $ui.Inner.Controls.Add($btnShow)
-    $ui.CardY += 6
-    [void](Add-CardText 'পাসওয়ার্ড শুধু এই PC-তেই যাচাই হবে — আপনি মালিক কিনা দেখার জন্য। কোথাও রাখা বা পাঠানো হবে না, ফাইলে নয়, সহকারীর কাছেও নয়।  Checked on this PC only, never stored or sent.' 9.5 -Muted -Gap 16)
-
-    $chkNoPassword = Add-Check 'আমার অ্যাকাউন্টে পাসওয়ার্ড নেই / PIN বা Microsoft অ্যাকাউন্ট' `
-        'তাহলে পাসওয়ার্ডের ঘর খালি থাকবে, আর নিচের সম্মতির ঘরে টিক দেওয়াই আপনার প্রমাণ। No password, PIN only, or a Microsoft account.'
-    $chkNoPassword.Add_CheckedChanged({
-        $txtPassword.Enabled = -not $chkNoPassword.Checked
-        $btnShow.Enabled = -not $chkNoPassword.Checked
-        if ($chkNoPassword.Checked) { $txtPassword.Clear() }
-    })
     End-Card
 
     # ---- card: your choices -------------------------------------------------
@@ -794,39 +742,9 @@ function Show-SetupForm {
             $lblError.Text = 'আগে নিচের সম্মতির ঘরে টিক দিন — "আমি এই PC-র মালিক..."। / Please tick the consent box first.'; return
         }
 
+        # No password was asked for: the consent box above, your own
+        # Tailscale network and the one-time pairing code are the locks.
         $verified = 'consent-checkbox'
-        if (-not $chkNoPassword.Checked) {
-            if (-not $txtPassword.Text) {
-                $lblError.Text = 'পাসওয়ার্ড দিন, অথবা "আমার অ্যাকাউন্টে পাসওয়ার্ড নেই" ঘরে টিক দিন। / Enter the password, or tick the no-password box.'; return
-            }
-            $btnSetup.Enabled = $false
-            $btnSetup.Text = 'যাচাই হচ্ছে... / Checking...'
-            $form.Refresh()
-            $plain = $txtPassword.Text
-            try {
-                $result = Test-OwnerPassword $txtUser.Text $plain
-            } finally {
-                # Its one job is done.  (.NET strings cannot be scrubbed
-                # byte for byte; clearing the box and dropping every
-                # reference is the honest best a form can do, and it was
-                # never written anywhere.)
-                $txtPassword.Clear()
-                $plain = $null
-                [GC]::Collect()
-            }
-            $btnSetup.Enabled = $true
-            $btnSetup.Text = 'সেটআপ করো  /  Set up'
-
-            if ($result -eq $false) {
-                $lblError.Text = 'পাসওয়ার্ড মিলল না, তাই সেটআপ এগোল না। আবার দেখে লিখুন। PIN বা Microsoft অ্যাকাউন্ট হলে উপরের ওই ঘরে টিক দিন।'
-                return
-            }
-            if ($null -eq $result) {
-                $lblError.Text = 'Windows এইভাবে যাচাই করতে পারল না (PIN / Microsoft অ্যাকাউন্টে এমন হয়)। "আমার অ্যাকাউন্টে পাসওয়ার্ড নেই" ঘরে টিক দিয়ে আবার চাপ দিন।'
-                return
-            }
-            $verified = 'windows-password'
-        }
 
         $assistantName = ''
         if ($txtAssistant.Tag -ne 'placeholder') {
@@ -841,14 +759,13 @@ function Show-SetupForm {
             AutoStart     = [bool]$chkAutoStart.Checked
             KeepAwake     = [bool]$chkKeepAwake.Checked
             VerifiedBy    = $verified
-            # Deliberately no password in here.  Ever.
+            # No password exists to put in here.  Ever.
         }
         $form.DialogResult = [System.Windows.Forms.DialogResult]::OK
         $form.Close()
     })
 
     $answer = $form.ShowDialog()
-    $txtPassword.Clear()
     $form.Dispose()
     if ($answer -ne [System.Windows.Forms.DialogResult]::OK) { return $null }
     return $script:SetupChoices
@@ -1257,8 +1174,8 @@ function Publish-Setup($Setup) {
     $choices = $Setup.Choices
 
     # config.json: merge, never clobber.  Device name, username, the
-    # assistant's name and the port are plain information; the password is
-    # not here and never was.
+    # assistant's name and the port are plain information; no password
+    # was ever asked for, so none can be here.
     $configPath = Join-Path $StateDir 'config.json'
     $config = @{}
     if (Test-Path $configPath) {

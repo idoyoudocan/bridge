@@ -145,7 +145,7 @@ class TestCodeFileAndHealth(unittest.TestCase):
             self.assertEqual(set(health),
                              {"name", "version", "paired", "pairing_open"})
             self.assertEqual(health["name"], "techseba-bridge")
-            self.assertEqual(health["version"], "0.2.0")
+            self.assertEqual(health["version"], "0.2.1")
             self.assertIs(health["paired"], False)
             self.assertIs(health["pairing_open"], True)
 
@@ -271,7 +271,7 @@ class TestBannerAndNames(unittest.TestCase):
         self.assertIn("TECHSEBA BRIDGE", text)
         self.assertIn("Techseba", text)
         self.assertIn("Md Imran Hossain", text)
-        self.assertIn("0.2.0", text)
+        self.assertIn("0.2.1", text)
         self.assertIn("your AI assistant", text)
         self.assertIn("আপনার AI সহকারী", text)
         self.assertNotRegex(text, r"\bIdo\b")
@@ -327,7 +327,7 @@ class TestBannerAndNames(unittest.TestCase):
             ["--code-file", "somewhere/code.txt", "--plain-console"])
         self.assertEqual(str(args.code_file), "somewhere/code.txt")
         self.assertTrue(args.plain_console)
-        self.assertEqual(agent_mod.VERSION, "0.2.0")
+        self.assertEqual(agent_mod.VERSION, "0.2.1")
         self.assertEqual(agent_mod.EXIT_BIND_FAILED, 3)
 
 
@@ -415,12 +415,12 @@ class TestClientAddressAndIdentity(unittest.TestCase):
 
     def test_real_health_is_accepted(self):
         port, _ = serve_once(self, 200, json.dumps(
-            {"name": "techseba-bridge", "version": "0.2.0",
+            {"name": "techseba-bridge", "version": "0.2.1",
              "paired": False, "pairing_open": True}).encode())
         client = client_mod.Client("127.0.0.1", port, timeout=5,
                                    proxy_disabled=True)
         health = client_mod.verified_health(client, "127.0.0.1", port)
-        self.assertEqual(health["version"], "0.2.0")
+        self.assertEqual(health["version"], "0.2.1")
 
     def test_pair_sends_no_code_to_another_program(self):
         port, seen = serve_once(self, 200, json.dumps(
@@ -442,7 +442,7 @@ class TestClientAddressAndIdentity(unittest.TestCase):
 
     def test_health_command_uses_the_address_port(self):
         port, seen = serve_once(self, 200, json.dumps(
-            {"name": "techseba-bridge", "version": "0.2.0",
+            {"name": "techseba-bridge", "version": "0.2.1",
              "paired": True, "pairing_open": False}).encode())
         env = {**os.environ}
         for key in ("HTTPS_PROXY", "https_proxy", "TECHSEBA_BRIDGE_PROXY"):
@@ -453,7 +453,7 @@ class TestClientAddressAndIdentity(unittest.TestCase):
             capture_output=True, text=True, env=env, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"127.0.0.1:{port}", result.stdout)
-        self.assertIn("Techseba Bridge 0.2.0", result.stdout)
+        self.assertIn("Techseba Bridge 0.2.1", result.stdout)
         self.assertEqual(seen, ["/health"])
 
 

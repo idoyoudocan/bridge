@@ -7,14 +7,20 @@
 # browser, and give the pairing code to your assistant.  Nothing to set up
 # by hand: no VNC, no SSH key, no forwarder, no proxy, no port forwarding.
 #
-# About the password, honestly
-# ----------------------------
-# On Linux it has a real job: installing Tailscale, xdotool and scrot with
-# apt needs sudo.  It goes to `sudo -S` on this machine only, once, and is
-# then cleared from memory.  It is never written to a file, a log or the
-# config, and never sent to your assistant.  The bridge itself runs as you,
-# in your own session, with no password at all.  Tailscale sign-in happens
-# in your browser on Tailscale's own page - we never see that password.
+# No password in the form, on purpose
+# -----------------------------------
+# The bridge runs as you, in your own signed-in session, so remote access
+# never needed your PC password.  The real locks are your own Tailscale
+# network (this PC is never on the public internet) plus the one-time
+# pairing code, then a 256-bit token - and the explicit "I own this PC"
+# consent box.  An earlier form also collected the sudo password up front;
+# it is gone, at the owner's word, after the first real setup.  Now sudo is
+# asked for ONLY when something really needs it (a missing package,
+# installing or connecting Tailscale, an active ufw rule), and then sudo
+# itself asks, in the terminal, with its own prompt - this installer never
+# sees, stores or sends a password.  If everything is already installed
+# and connected, no password is asked at all.  Tailscale sign-in happens in
+# your browser on Tailscale's own page - we never see that password either.
 #
 # Wayland, honestly: Wayland blocks one program from sending mouse and
 # keyboard input to another, on purpose.  On Wayland the assistant can see
@@ -82,7 +88,7 @@ session_type() {
 # The one form: zenity, else tkinter, else the terminal.  Same questions.
 # --------------------------------------------------------------------------
 
-DEVICE_NAME=""; USER_NAME=""; ASSISTANT_NAME=""; PASSWORD=""
+DEVICE_NAME=""; USER_NAME=""; ASSISTANT_NAME=""
 ALLOW_COMMANDS=no; AUTO_START=no; KEEP_AWAKE=no; CONSENT=no
 
 yes_or_no() {
@@ -107,8 +113,9 @@ form_zenity() {
 নাম খালি রাখলে পাশে লেখা নামটাই বসবে। সহকারীর নাম না দিলে জানালায়
 শুধু \"আপনার AI সহকারী\" লেখা থাকবে।
 
-পাসওয়ার্ডটা শুধু এই PC-তেই sudo-তে যাবে (Tailscale আর দরকারি প্যাকেজ বসাতে)।
-ফাইলে, লগে, config-এ লেখা হবে না, সহকারীর কাছে পাঠানোও হবে না।
+এই ফর্মে PC-র পাসওয়ার্ডের ঘর নেই — আসল তালা আপনার নিজের Tailscale আর
+একবারের pairing code। প্যাকেজ বসাতে sudo লাগলে Ubuntu নিজেই terminal-এ
+চাইবে, শুধু তখনই; সব বসানো থাকলে পাসওয়ার্ডই লাগবে না।
 Tailscale-এর লগইন হবে আপনার browser-এ, Tailscale-এর নিজের পেজে।
 
 নিচে ৪টা পছন্দ, সব default \"না\"। Command বন্ধ থাকাই নিরাপদ —
@@ -117,7 +124,6 @@ Tailscale-এর লগইন হবে আপনার browser-এ, Tailscale-�
         --add-entry="PC-র নাম (খালি = $(hostname))" \
         --add-entry="Username (খালি = ${USER:-})" \
         --add-entry="সহকারীর নাম, ঐচ্ছিক (যেমন Ido)" \
-        --add-password="এই PC-র পাসওয়ার্ড (sudo)" \
         --add-combo="১। সহকারীকে command চালাতে দেওয়া?" --combo-values="না / No|হ্যাঁ / Yes" \
         --add-combo="২। লগইন করলে নিজে শুরু হবে?" --combo-values="না / No|হ্যাঁ / Yes" \
         --add-combo="৩। PC-কে ঘুমাতে না দেওয়া?" --combo-values="না / No|হ্যাঁ / Yes" \
@@ -133,11 +139,11 @@ Tailscale-এর লগইন হবে আপনার browser-এ, Tailscale-�
     done
     fields+=("$rest")
     DEVICE_NAME="${fields[0]:-}"; USER_NAME="${fields[1]:-}"
-    ASSISTANT_NAME="${fields[2]:-}"; PASSWORD="${fields[3]:-}"
-    ALLOW_COMMANDS="$(yes_or_no "${fields[4]:-}")"
-    AUTO_START="$(yes_or_no "${fields[5]:-}")"
-    KEEP_AWAKE="$(yes_or_no "${fields[6]:-}")"
-    CONSENT="$(yes_or_no "${fields[7]:-}")"
+    ASSISTANT_NAME="${fields[2]:-}"
+    ALLOW_COMMANDS="$(yes_or_no "${fields[3]:-}")"
+    AUTO_START="$(yes_or_no "${fields[4]:-}")"
+    KEEP_AWAKE="$(yes_or_no "${fields[5]:-}")"
+    CONSENT="$(yes_or_no "${fields[6]:-}")"
     out=""; fields=()
     return 0
 }
@@ -156,7 +162,6 @@ form_tkinter() {
             device_name) DEVICE_NAME="$value" ;;
             username) USER_NAME="$value" ;;
             assistant_name) ASSISTANT_NAME="$value" ;;
-            password) PASSWORD="$value" ;;
             allow_commands) ALLOW_COMMANDS="$value" ;;
             auto_start) AUTO_START="$value" ;;
             keep_awake) KEEP_AWAKE="$value" ;;
@@ -182,15 +187,13 @@ form_terminal() {
     echo
     echo "  Techseba Bridge - সেটআপ / Set up"
     echo "  আপনার নিজের PC, আপনার নিজের সহকারী — চাবি আপনার হাতেই।"
-    echo "  পাসওয়ার্ড শুধু এই PC-তেই sudo-তে যাবে, কোথাও রাখা বা পাঠানো হবে না।"
+    echo "  PC-র পাসওয়ার্ড চাওয়া হবে না — তালা Tailscale আর একবারের কোড। sudo লাগলে Ubuntu নিজেই চাইবে।"
     echo "  ধাপ ১ এই ফর্ম  ->  ধাপ ২ Tailscale লগইন  ->  ধাপ ৩ কোড সহকারীকে দিন"
     echo
     printf 'PC-র নাম [%s]: ' "$(hostname)"; read -r DEVICE_NAME || true
     printf 'Username [%s]: ' "${USER:-}"; read -r USER_NAME || true
     printf 'সহকারীর নাম, ঐচ্ছিক (যেমন Ido; খালি = আপনার AI সহকারী): '
     read -r ASSISTANT_NAME || true
-    printf 'এই PC-র পাসওয়ার্ড (sudo, দেখা যাবে না): '
-    read -r -s PASSWORD || true; echo
     ALLOW_COMMANDS="$(ask_yes_no 'সহকারীকে command চালাতে দেওয়া? (বন্ধ থাকাই নিরাপদ)')"
     AUTO_START="$(ask_yes_no 'লগইন করলে নিজে শুরু হবে?')"
     KEEP_AWAKE="$(ask_yes_no 'PC-কে ঘুমাতে না দেওয়া?')"
@@ -213,49 +216,61 @@ show_form() {
 }
 
 # --------------------------------------------------------------------------
-# sudo: the password's one job, then it is gone
+# sudo: only when something really needs it, and only sudo's own prompt
 # --------------------------------------------------------------------------
 
-ask_password_again() {
-    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
-        # zenity's password dialog takes no --text, so the title says it.
-        zenity --password --title="Techseba Bridge - পাসওয়ার্ড মিলল না, আবার দিন (sudo)" 2>/dev/null
-    else
-        local again=""
-        printf 'পাসওয়ার্ড মিলল না। আবার দিন: ' >&2
-        read -r -s again || true
-        echo >&2
-        printf '%s' "$again"
-    fi
-}
-
+SUDO_READY=""
 ensure_sudo() {
+    # Called lazily - a missing package, Tailscale to install or connect,
+    # an active ufw.  Never from the form, never with a password of ours:
+    # sudo asks in this terminal itself, checks it itself, and remembers
+    # it for a few minutes itself.  All talk goes to stderr, because
+    # connect_tailscale runs inside $(...) and its stdout is the IP.
+    [ -n "$SUDO_READY" ] && return 0
     command -v sudo >/dev/null 2>&1 || die "এই PC-তে sudo নেই, তাই প্যাকেজ বসানো যাচ্ছে না।
 Admin user দিয়ে লগইন করে আবার চালান। / No sudo on this machine."
-
     if sudo -n true 2>/dev/null; then
-        PASSWORD=""; unset PASSWORD
-        note "sudo আগে থেকেই খোলা আছে; পাসওয়ার্ড লাগল না।"
+        SUDO_READY=1
+        note "sudo আগে থেকেই খোলা আছে; পাসওয়ার্ড লাগল না।" >&2
         return 0
     fi
+    note "এবার Ubuntu নিজেই sudo পাসওয়ার্ড চাইবে, এই terminal-এই —" >&2
+    note "শুধু প্যাকেজ/Tailscale-এর কাজটার জন্য। আমরা ওটা দেখি না।" >&2
+    if sudo -v; then
+        SUDO_READY=1
+        return 0
+    fi
+    die "sudo হচ্ছে না। হয় পাসওয়ার্ড মেলেনি, নয় এই user-এর sudo-র অনুমতি নেই,
+নয় terminal ছাড়া চালানো হয়েছে।
 
-    local attempt
-    for attempt in 1 2 3; do
-        if [ -n "${PASSWORD:-}" ] && printf '%s\n' "$PASSWORD" | sudo -S -p '' -v 2>/dev/null; then
-            PASSWORD=""; unset PASSWORD
-            note "sudo হয়ে গেছে। পাসওয়ার্ড মুছে ফেলা হলো — কোথাও লেখা হয়নি।"
-            return 0
-        fi
-        PASSWORD=""
-        [ "$attempt" -lt 3 ] || break
-        PASSWORD="$(ask_password_again)" || PASSWORD=""
-        [ -n "$PASSWORD" ] || break
+Ubuntu-তে প্রথম user-টাই admin। সেই user দিয়ে terminal থেকে আবার চালান:
+  bash installer/install-ubuntu.sh
+/ sudo failed: wrong password, this user is not an administrator, or no
+terminal to ask in."
+}
+
+install_packages() {
+    # Already-installed means no sudo at all: a second PC that is ready
+    # should not be asked for a password just to prove a point.
+    # xdotool and scrot go in even on Wayland, so logging in on Xorg later
+    # just works, with no second setup.
+    local want="python3 xdotool scrot gnome-screenshot xdg-utils
+                x11-xserver-utils curl ca-certificates xclip wl-clipboard"
+    local missing="" pkg
+    for pkg in $want; do
+        dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null \
+            | grep -q 'install ok installed' || missing="$missing $pkg"
     done
-    PASSWORD=""; unset PASSWORD
-    die "sudo হচ্ছে না। হয় পাসওয়ার্ড ভুল, নয় এই user-এর sudo-র অনুমতি নেই।
-
-Ubuntu-তে প্রথম user-টাই admin। সেই user দিয়ে লগইন করে আবার চালান।
-কিছুই বদলানো হয়নি। / sudo failed: wrong password, or this user is not an administrator."
+    if [ -z "$missing" ]; then
+        note "দরকারি প্যাকেজ সব আগেই বসানো আছে — sudo লাগল না।"
+        return 0
+    fi
+    note "বসাতে হবে:$missing"
+    ensure_sudo
+    sudo apt-get update
+    # shellcheck disable=SC2086  # $missing is a plain package list we built
+    apt_install $missing \
+        || die "প্যাকেজ বসাতে গিয়ে apt আটকে গেল। উপরের বার্তাটা দেখুন; Internet ঠিক থাকলে আবার চালান।"
 }
 
 apt_install() {
@@ -278,6 +293,7 @@ tailscale_ip() {
 
 install_tailscale() {
     command -v tailscale >/dev/null 2>&1 && { note "Tailscale আগে থেকেই আছে।"; return 0; }
+    ensure_sudo
 
     local distro=ubuntu codename=""
     if [ -r /etc/os-release ]; then
@@ -310,6 +326,7 @@ connect_tailscale() {
     local ip
     if ip="$(tailscale_ip)"; then note "আগে থেকেই connected: $ip" >&2; printf '%s' "$ip"; return 0; fi
 
+    ensure_sudo
     sudo systemctl enable --now tailscaled >/dev/null 2>&1 || true
 
     # `tailscale up` prints a sign-in link and waits.  We open that link in
@@ -386,11 +403,13 @@ firewall() {
         note "ufw নেই; দরকারও নেই — bridge শুধু Tailscale-এর ঠিকানাতেই শোনে।"
         return 0
     fi
-    if ! sudo ufw status 2>/dev/null | grep -qi 'Status: active'; then
+    if ! grep -qi '^ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null; then
         note "ufw বন্ধ আছে, আমি চালু করছি না (ওটা আপনার সিদ্ধান্ত)।"
         note "Bridge এমনিতেই শুধু Tailscale-এর ঠিকানাতে শোনে, বাকি সবাইকে ফেরায়।"
         return 0
     fi
+    ensure_sudo
+    sudo ufw status 2>/dev/null | grep -qi 'Status: active' || return 0
     # A re-run that had to move ports must not leave the old door open.
     local old_port
     old_port="$(python3 - "$INSTALL_DIR/install.json" <<'PY' 2>/dev/null
@@ -697,13 +716,12 @@ else
     ASSISTANT_TO="আপনার AI সহকারীকে"
 fi
 if [ "$CONSENT" != yes ]; then
-    PASSWORD=""; unset PASSWORD
     die "সম্মতির ঘরে হ্যাঁ বলা হয়নি, তাই সেটআপ এগোল না। কিছুই বদলানো হয়নি।
 আবার চালিয়ে \"আমি এই PC-র মালিক\" ঘরে হ্যাঁ দিন।"
 fi
 if [ "$USER_NAME" != "${USER:-}" ]; then
     note "লক্ষ করুন: আপনি লগইন করে আছেন ${USER:-} হিসেবে, আর bridge সেই"
-    note "session-এই চলবে। sudo-র পাসওয়ার্ডটাও ${USER:-}-এরই হতে হবে।"
+    note "session-এই চলবে। sudo লাগলে Ubuntu ${USER:-}-এর পাসওয়ার্ডই চাইবে।"
 fi
 
 AGENT_SOURCE=""
@@ -718,22 +736,13 @@ done
 # No pretend features: an agent without a Linux backend would show a test
 # screen and quietly do nothing, and the owner would be the last to know.
 if ! grep -q 'xdotool' "$AGENT_SOURCE"; then
-    PASSWORD=""; unset PASSWORD
     die "এই agent-টাতে Linux-এর স্ক্রিন-মাউস-কিবোর্ড এখনো নেই, তাই আমি বসাচ্ছি না।
 ভুয়া জিনিস বসিয়ে \"হয়ে গেছে\" বলা যাবে না। নতুন সংস্করণ নিয়ে আবার চালান।
 / This agent build has no Linux backend yet; refusing to install a pretend one."
 fi
 
-step "sudo (পাসওয়ার্ডের একটাই কাজ)"
-ensure_sudo
-
 step "দরকারি প্যাকেজ (python3, xdotool, scrot...)"
-sudo apt-get update
-# xdotool and scrot go in even on Wayland, so logging in on Xorg later just
-# works, with no second setup.
-apt_install python3 xdotool scrot gnome-screenshot xdg-utils \
-            x11-xserver-utils curl ca-certificates xclip wl-clipboard \
-    || die "প্যাকেজ বসাতে গিয়ে apt আটকে গেল। উপরের বার্তাটা দেখুন; Internet ঠিক থাকলে আবার চালান।"
+install_packages
 
 step "ধাপ ২ / ৩ — Tailscale (আপনার নিজের নেটওয়ার্ক — PC-টা internet-এ খোলা নয়)"
 install_tailscale
@@ -764,7 +773,7 @@ done
 chmod +x "$INSTALL_DIR/uninstall-ubuntu.sh" 2>/dev/null || true
 
 # config.json: merge, never clobber.  Name and username are plain
-# information; the password is not here and never was.
+# information; no password was ever asked for, so none can be here.
 ALLOW_COMMANDS="$ALLOW_COMMANDS" DEVICE_NAME="$DEVICE_NAME" USER_NAME="$USER_NAME" \
 ASSISTANT_NAME="$ASSISTANT_NAME" PORT="$PORT" \
 STATE_DIR="$STATE_DIR" python3 <<'PY'

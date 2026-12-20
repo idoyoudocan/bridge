@@ -3,10 +3,11 @@
 
 Used by install-ubuntu.sh when zenity is not there.  It prints the choices
 as ``key=value`` lines on stdout for the installer that launched it -- and
-nowhere else.  The password line goes to that installer's memory, straight
-into ``sudo -S`` on this machine, and is then cleared.  This program never
-writes it to a file, a log or the network.
-
+nowhere else.  There is no PC password box, on purpose: the bridge runs
+in the owner's own signed-in session, so access never needed one.  The
+locks are the owner's Tailscale network plus the one-time pairing code.
+If Ubuntu needs sudo to install a package, sudo itself asks in the
+terminal at that moment - this program never sees a password.
 No assistant is built into this app.  It is open source and runs on other
 people's PCs, so the form asks, optionally, what the owner's own assistant
 is called; left blank, every window simply says "আপনার AI সহকারী"
@@ -204,7 +205,9 @@ def setup_form() -> int:
     text_block("এই একটা ফর্মই সব। VNC, SSH key, proxy — কিছুই হাতে সাজাতে হবে না। "
                "সেটআপ বোতামে চাপ দিলে দরকারি জিনিস নিজে নিজে বসবে; মাঝে শুধু "
                "Tailscale-এর নিজের পেজে নিজের অ্যাকাউন্টে লগইন করতে হবে "
-               "(ওই পাসওয়ার্ড আমরা নিই না, নিতেও পারি না)। শেষে একটা কোড "
+               "(ওই পাসওয়ার্ড আমরা নিই না)। এই ফর্মে PC-র পাসওয়ার্ডের ঘরও নেই — "
+               "আসল তালা আপনার Tailscale আর একবারের pairing code। প্যাকেজ "
+               "বসাতে sudo লাগলে Ubuntu নিজেই terminal-এ চাইবে। শেষে একটা কোড "
                "আসবে, ওটা সহকারীকে পাঠালেই শেষ।", 10, pady=(18, 4))
 
     def field(label, value="", hint=""):
@@ -226,32 +229,8 @@ def setup_form() -> int:
         "যেমন Ido। না দিলে জানালায় শুধু “আপনার AI সহকারী” লেখা থাকবে — "
         "এই অ্যাপে কারো নাম বসানো নেই।")
 
-    text_block("এই PC-র পাসওয়ার্ড (sudo) / This PC's password", 11,
-               bold=True, pady=(16, 4))
-    row = tk.Frame(frame, bg=PAPER)
-    row.pack(fill="x", padx=28)
-    password = tk.Entry(row, font=("TkDefaultFont", 12), show="•",
-                        relief="solid", borderwidth=1, highlightthickness=1,
-                        highlightbackground=BORDER, highlightcolor=EMERALD)
-    password.pack(side="left", fill="x", expand=True, ipady=8, ipadx=8)
-
-    def toggle():
-        hidden = password.cget("show") != ""
-        password.configure(show="" if hidden else "•")
-        eye.configure(text="লুকাও / Hide" if hidden else "দেখাও / Show")
-
-    eye = tk.Button(row, text="দেখাও / Show", command=toggle, padx=12, pady=8)
-    eye.pack(side="right", padx=(10, 0))
-    text_block("পাসওয়ার্ডটা শুধু এই PC-তেই sudo-তে যাবে — Tailscale আর দরকারি "
-               "প্যাকেজ বসানোর জন্য। ফাইলে, লগে, config-এ লেখা হবে না, "
-               "সহকারীর কাছে পাঠানোও হবে না। খালি রাখলে দরকার পড়লে পরে "
-               "আবার চাইবে।  Local sudo only, never stored or sent.",
-               9, MUTED, pady=(6, 0))
-
-    # Ubuntu really has four boxes.  Windows has a fifth ("no password /
-    # PIN or Microsoft account") because there the password is only proof
-    # the owner is sitting at the PC; here sudo either works or it does not,
-    # so inventing that box would be a pretend feature.
+    # Four boxes, the same four as Windows now that neither form asks
+    # for a PC password.
     section("আপনার পছন্দ — ৪টা ঘর  /  YOUR CHOICES")
     text_block("প্রথম তিনটা default বন্ধ; না বুঝলে বন্ধই রাখুন, সেটাই নিরাপদ।",
                9, MUTED, pady=(0, 6))
@@ -314,13 +293,11 @@ def setup_form() -> int:
             "device_name": device.get().strip() or socket.gethostname(),
             "username": username.get().strip() or (os.environ.get("USER") or getpass.getuser()),
             "assistant_name": assistant.get().strip()[:80],
-            "password": password.get(),
             "allow_commands": "yes" if choices["allow_commands"].get() else "no",
             "auto_start": "yes" if choices["auto_start"].get() else "no",
             "keep_awake": "yes" if choices["keep_awake"].get() else "no",
             "consent": "yes",
         })
-        password.delete(0, "end")
         root.destroy()
 
     buttons = tk.Frame(frame, bg=PAPER)

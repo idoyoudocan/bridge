@@ -153,37 +153,38 @@ PC-টা internet-এ খোলা নয়; আপনার Tailscale নে�
 3. **সহকারীর নাম (ঐচ্ছিক)** — আপনার সহকারীকে যে নামে ডাকেন, যেমন Ido।
    খালি রাখলে জানালায় শুধু "আপনার AI সহকারী" লেখা থাকবে। এই অ্যাপে
    কারো নাম বসানো নেই — ওটা সবার PC-তেই চলে।
-4. **এই PC-র পাসওয়ার্ড** — দেখাও/লুকাও বোতামে দেখে নেওয়া যায়।
-   এই পাসওয়ার্ড শুধু এই PC-তেই যাচাই হয় (Ubuntu-তে প্যাকেজ বসানোর
-   sudo-তে লাগে), তারপর মুছে যায়। **কোথাও লেখা হয় না, সহকারীর কাছে
-   পাঠানো হয় না।**
 
-তারপর টিকের ঘরগুলো। **Windows আর Ubuntu-তে ঘর এক নয়** — নিচে হুবহু
-যা দেখবেন তাই লেখা।
+> **PC-র পাসওয়ার্ডের কোনো ঘর নেই, ইচ্ছে করেই।** Bridge আপনার লগইন করা
+> session-এর ভেতরেই চলে, তাই যুক্ত হওয়ার জন্য PC-র পাসওয়ার্ড কোনোদিনই
+> লাগেনি। আগের সংস্করণে শুধু "মালিক নিজে বসে আছেন কিনা" যাচাইয়ের জন্য
+> একটা ঘর ছিল — প্রথম আসল সেটআপে Windows সঠিক পাসওয়ার্ডটাকেই ভুল বলল
+> (PIN / Microsoft অ্যাকাউন্টে এমন হয়), আর পাসওয়ার্ড ছাড়াই সব হলো। তাই
+> ঘরটা তুলে দেওয়া হয়েছে। **আসল তালা দুটোই ছিল, এখনো তাই:** আপনার নিজের
+> Tailscale নেটওয়ার্ক (PC-টা internet-এ খোলা নয়) আর একবারের pairing
+> code, তারপর 256-bit token — সঙ্গে নিচের সম্মতির ঘরটা। Ubuntu-তে প্যাকেজ
+> বসাতে sudo লাগলে **Ubuntu নিজেই** terminal-এ চাইবে, শুধু তখনই; সব বসানো
+> থাকলে পাসওয়ার্ডই লাগবে না। Windows-এ firewall-এর অনুমতি লাগলে Windows-এর
+> নিজের জানালা আসবে। আমরা কোনো পাসওয়ার্ড দেখি না, রাখিও না।
 
-### Windows-এ ৫টা ঘর
+তারপর টিকের ঘরগুলো — দুই জায়গাতেই ৪টা, নিচে হুবহু যা দেখবেন তাই লেখা।
 
-1. **"আমার অ্যাকাউন্টে পাসওয়ার্ড নেই / PIN বা Microsoft অ্যাকাউন্ট"** —
-   PC-তে PIN দিয়ে ঢোকেন, Microsoft অ্যাকাউন্ট, বা পাসওয়ার্ডই নেই?
-   তাহলে **এই ঘরে টিক দিন**, পাসওয়ার্ডের ঘর খালি থাকবে। নিচের সম্মতির
-   ঘরে টিক দেওয়াই তখন আপনার প্রমাণ। সাধারণ পাসওয়ার্ড থাকলে টিক
-   দেবেন না, পাসওয়ার্ডটা লিখুন।
-2. **"সহকারীকে command চালাতে দেওয়া"** — **বন্ধই রাখুন।** স্ক্রিন,
+### Windows-এ ৪টা ঘর
+
+1. **"সহকারীকে command চালাতে দেওয়া"** — **বন্ধই রাখুন।** স্ক্রিন,
    মাউস, কিবোর্ড, ফাইলের জন্য লাগে না। চালু করলে সহকারী এই PC-তে
    যেকোনো command চালাতে পারবে; দরকার বুঝে পরে আবার সেটআপ চালিয়ে
    দেওয়া যায়।
-3. **"Windows চালু হলে নিজে শুরু হবে"** — চাইলে টিক দিন। PC চালু করে
+2. **"Windows চালু হলে নিজে শুরু হবে"** — চাইলে টিক দিন। PC চালু করে
    লগইন করলেই জানালাটা চোখের সামনে খুলবে, লুকানো কিছু নয়।
-4. **"PC-কে ঘুমাতে না দেওয়া"** — PC ঘুমিয়ে গেলে বা স্ক্রিন লক হলে
+3. **"PC-কে ঘুমাতে না দেওয়া"** — PC ঘুমিয়ে গেলে বা স্ক্রিন লক হলে
    সহকারী কিছুই দেখে না। চার্জে থাকলে এটা কাজের; বিদ্যুৎ একটু বেশি
    খরচ হবে।
-5. **"আমি এই PC-র মালিক, আর আমি নিজে এই সেটআপ করছি"** — **টিক দিতেই
+4. **"আমি এই PC-র মালিক, আর আমি নিজে এই সেটআপ করছি"** — **টিক দিতেই
    হবে**, এটা ছাড়া সেটআপ এগোবে না।
 
 ### Ubuntu-তে ৪টা ঘর
 
-Ubuntu-তে PIN-এর ঘরটা নেই, কারণ এখানে পাসওয়ার্ডটা প্রমাণ নয় — ওটা
-দিয়ে সত্যিই প্যাকেজ বসে (sudo)। ঘরগুলো টিকের বদলে **হ্যাঁ/না** বাছাই
+একই ৪টা ঘর। ঘরগুলো টিকের বদলে **হ্যাঁ/না** বাছাই
 হিসেবেও আসতে পারে, জিনিস একই:
 
 1. **"সহকারীকে command চালাতে দেওয়া"** — বন্ধই রাখুন, উপরের কারণেই।
@@ -355,11 +356,13 @@ PC-তে token মুছে যাওয়ার পর ওই জোড়া
   (Smart App Control বন্ধ করবেন না)। মূল ZIP-টা Unblock করে (গাইডের
   শুরুর লাল বাক্স) আবার নতুন জায়গায় Extract করুন — আগের খোলা
   ফোল্ডারটা নয় — তারপর নতুন ফোল্ডার থেকে `Install.bat` চালান।
-- **পাসওয়ার্ড মিলছে না (Windows):** PIN, Microsoft অ্যাকাউন্ট বা
-  পাসওয়ার্ড না থাকলে ফর্মের **১ নম্বর ঘরে** টিক দিন। PIN পাসওয়ার্ডের
-  ঘরে লিখবেন না।
-- **sudo হচ্ছে না (Ubuntu):** পাসওয়ার্ড ভুল, নয় এই user admin নয়।
+- **PC-র পাসওয়ার্ড কোথায় দেব?** কোথাও না — ঘরই নেই। PIN, Microsoft
+  অ্যাকাউন্ট, পাসওয়ার্ড ছাড়া PC, সব একইভাবে চলবে। তালা Tailscale আর
+  একবারের pairing code।
+- **sudo হচ্ছে না (Ubuntu):** প্যাকেজ/Tailscale বসানোর সময় Ubuntu নিজে
+  terminal-এ যে পাসওয়ার্ড চায়, সেটা মেলেনি, নয় এই user admin নয়।
   Ubuntu-তে প্রথম user-টাই admin — সেই user দিয়ে লগইন করে আবার চালান।
+  সব বসানো আর connected থাকলে sudo-ই চাওয়া হবে না।
 - **"port দখল" জানালা:** ধাপ ৫ দেখুন। অন্য প্রোগ্রাম হলে **অন্য ফাঁকা
   port**-ই সবচেয়ে সহজ; Bridge নিজে চললে জানালা বন্ধ করে আবার চেষ্টা।
 - **শেষ জানালায় কোড নেই / "শেষ হয়নি" বলছে:** মানে Bridge সত্যি চালু
@@ -540,35 +543,38 @@ The top of the form shows the three steps: **1 Form → 2 Tailscale →
 3. **Your assistant's name (optional)** — whatever you call yours, like
    Ido. Left blank, the windows simply say "your AI assistant". Nobody's
    name is built into this app; it runs on everybody's PC.
-4. **This PC's password** — with a show/hide button. It is checked on this
-   PC only (on Ubuntu it is the `sudo` that installs packages), then
-   discarded. **Never written anywhere, never sent to the assistant.**
 
-Then the tick boxes. **Windows and Ubuntu do not have the same boxes** —
-below is exactly what you will see.
+> **There is no PC password box, on purpose.** The bridge runs inside your
+> already signed-in session, so connecting never needed your PC password.
+> An earlier version asked for it only as proof the owner was sitting
+> there — and on the first real setup Windows rejected the owner's
+> *correct* password (PIN / Microsoft accounts do that), while leaving it
+> out worked. So the box is gone. **The real locks always were:** your own
+> Tailscale network (this PC is never on the public internet) plus the
+> one-time pairing code, then a 256-bit token — and the consent box below.
+> On Ubuntu, if a package needs sudo, **Ubuntu itself** asks in the
+> terminal, only then; if everything is installed, no password is asked
+> at all. On Windows the firewall permission is Windows' own window. We
+> never see or keep a password.
 
-### On Windows, five boxes
+Then the tick boxes — four on both, exactly as you will see them.
 
-1. **"আমার অ্যাকাউন্টে পাসওয়ার্ড নেই / PIN বা Microsoft অ্যাকাউন্ট"**
-   (no password / PIN or Microsoft account) — you sign in with a PIN, a
-   Microsoft account, or no password at all? **Tick this**, and leave the
-   password box empty; the consent box below is then your proof. With an
-   ordinary password, don't tick it — type the password.
-2. **Allow commands** — **leave it off.** Screen, mouse, keyboard and
+### On Windows, four boxes
+
+1. **Allow commands** — **leave it off.** Screen, mouse, keyboard and
    files don't need it. On means the assistant can run any command on this
    PC; you can re-run setup later if you ever really want it.
-3. **Start with Windows** — tick if you like. The window still opens in
+2. **Start with Windows** — tick if you like. The window still opens in
    plain sight when you log in, nothing hidden.
-4. **Keep this PC awake** — a sleeping or locked PC is invisible to the
+3. **Keep this PC awake** — a sleeping or locked PC is invisible to the
    assistant. Useful while plugged in; uses a little more power.
-5. **"আমি এই PC-র মালিক, আর আমি নিজে এই সেটআপ করছি"** (I own this PC,
+4. **"আমি এই PC-র মালিক, আর আমি নিজে এই সেটআপ করছি"** (I own this PC,
    and I am setting this up myself) — **you must tick this**, or setup will
    not continue.
 
 ### On Ubuntu, four boxes
 
-There is no PIN box here, because the password is not just proof — it
-really installs packages (`sudo`). The boxes may appear as **yes/no**
+The same four boxes. They may appear as **yes/no**
 choices instead of ticks; same thing:
 
 1. **Allow commands** — leave it off, for the reason above.
@@ -736,12 +742,13 @@ never work again anyway, but clean is better.
   turn Smart App Control off). Unblock the original ZIP (the red box at the
   top), extract it again somewhere new — not the old folder — and run
   `Install.bat` from there.
-- **The password doesn't match (Windows):** With a PIN, a Microsoft account
-  or no password, tick **box 1** on the form. Don't type a PIN into the
-  password box.
-- **sudo fails (Ubuntu):** Wrong password, or this user is not an
-  administrator. Ubuntu's first user is the administrator — log in as them
-  and run it again.
+- **Where do I type my PC password?** Nowhere — there is no box. PIN,
+  Microsoft account, or no password at all, it works the same. The locks
+  are Tailscale and the one-time pairing code.
+- **sudo fails (Ubuntu):** The password Ubuntu itself asked for in the
+  terminal didn't match, or this user is not an administrator. Ubuntu's
+  first user is the administrator — log in as them and run it again. If
+  everything is installed and connected, sudo is never asked for.
 - **A "port in use" window:** See Step 5. Another program — the **other
   free port** is easiest. The bridge itself — close its window and retry.
 - **No code in the final window, or it says "not finished":** The bridge

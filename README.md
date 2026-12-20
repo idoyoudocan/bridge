@@ -31,12 +31,14 @@ forwarder — কিছুই হাতে সাজাতে হবে না�
 - **Commands are a separate permission**, off by default.
 - **Audit log on your PC.** Every action is logged; typed text never is
   (only a character count), tokens and codes never are.
-- **Your password stays yours.** The setup form's password is checked on the
-  PC itself (Windows: proof the owner is sitting there; Ubuntu: `sudo` to
-  install packages), then discarded. It is never written to a file or log,
-  never sent to the assistant. Tailscale login happens only in Tailscale's
-  own window.
-
+- **No PC password, ever.** The form has no password box: the bridge runs
+  in your own signed-in session, so access never needed one (an earlier
+  proof-of-owner box was removed after Windows rejected the owner's
+  correct password on the first real setup). The locks are your Tailscale
+  network plus the one-time pairing code, then the token. If Ubuntu needs
+  sudo to install a package, sudo itself asks in the terminal, only then;
+  Windows asks in its own window. Tailscale login happens only in
+  Tailscale's own window. We never see a password.
 > ⚠️ This is remote-access software. Install it only on computers you own,
 > for an assistant you trust, and read the code — it's small on purpose.
 
@@ -55,9 +57,9 @@ called (like Ido), and blank stays "your AI assistant" on every PC.
    block `Install.bat` — do not turn Smart App Control off. See SETUP.md.
 2. Double-click `installer/Install.bat`.
 3. One form (বাংলা + English): PC name, username, your assistant's name
-   (optional), password, and five boxes — no password / PIN or Microsoft
-   account, commands, auto-start, keep awake (all off by default), and
-   "I own this PC".
+   (optional), and four boxes — commands, auto-start, keep awake (all off
+   by default), and "I own this PC". **No password box** — PIN, Microsoft
+   account or no password, it works the same.
 4. Log in to Tailscale in Tailscale's own window, with the **same account**
    as your assistant's machine.
 5. The final window shows your **Address (IP:port)** and a pairing code,
@@ -70,8 +72,9 @@ Tailscale, Python, firewall rule (tailnet only), shortcuts — all automatic.
 ### Ubuntu
 1. Double-click `installer/Techseba-Bridge-Setup.desktop`, or run
    `bash installer/install-ubuntu.sh`.
-2. Same one form, with four boxes (no PIN box: the password is the real
-   `sudo`). The Tailscale login link opens in your browser.
+2. Same one form, same four boxes, no password. Sudo is asked for only if
+   a package or Tailscale really needs it, by sudo itself in the terminal.
+   The Tailscale login link opens in your browser.
 3. **Address (IP:port)** + pairing code at the end, with Copy — a taken
    port is caught the same way, and every shortcut and rule carries the
    port that was actually chosen.
