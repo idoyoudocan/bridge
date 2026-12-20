@@ -28,7 +28,7 @@ Default port: **8765**.
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
 | GET | /info | | hostname, os, user, screen size, capabilities, commands_enabled |
-| GET | /screenshot | `?max_width=1600` optional | PNG bytes, headers X-Screen-Width/Height, X-Image-Width/Height, X-Screen-X/Y (virtual screen origin) |
+| GET | /screenshot | `?max_width=1600` optional | PNG bytes, headers X-Screen-Width/Height, X-Image-Width/Height, X-Screen-X/Y (virtual screen origin), X-Image-Origin-X/Y, plus X-Region-* on a region shot (see below) |
 | POST | /mouse/move | `{"x":int,"y":int}` | `{"ok":true}` |
 | POST | /mouse/click | `{"x":int,"y":int,"button":"left\|right\|middle","count":1}` | ok |
 | POST | /mouse/scroll | `{"x":int,"y":int,"amount":int}` (positive = down, in wheel notches) | ok |
@@ -44,6 +44,256 @@ Default port: **8765**.
 
 Errors: JSON `{"error":"message"}` with proper status (400/401/403/404/409/413/429/500,
 plus 501 when this machine's session honestly cannot do the thing — see Wayland below).
+An error may carry extra fields worth acting on (a 409 from `/ui/click`
+carries the `candidates`); clients should show them, not drop them.
+
+## Token-efficient endpoints (0.3.0)
+
+The client is usually an AI assistant, and an AI pays for every token it
+reads. A full screenshot is the most expensive and least exact way to
+look at a screen, so since 0.3.0 the agent can describe the screen as
+short text (Windows UI Automation / Linux AT-SPI where available), act
+on elements by name, wait on the PC instead of being polled, and run
+many actions in one call. Screenshots remain for what text cannot
+describe — see the honest limits at the end of this section, and
+`docs/AI-GUIDE.md` for the order to use these in.
+
+All of these need auth and are audit-logged like the rest (typed text
+still only as a character count; screen text and element names stay
+out of the log).
+
+`PAUSED` blocks the reading endpoints too, not only the acting ones:
+while paused everything except `GET /health` and `GET /info` (the
+latter still with auth, so a client can be told plainly that it is
+paused) answers 403. A screenshot was always refused while paused,
+and the text of the owner's screen *is* the owner's screen — pausing
+means stop looking as well as stop touching. A wait or batch already
+in progress stops at once too; the owner reaching for the off switch
+should not have to wait out somebody's timeout.
+
+`GET /info` `capabilities` names only what this machine can really do
+right now. Beside the base `screenshot` / `mouse` / `keyboard` /
+`open` / `files` (and `command` only when the owner enabled it), the
+0.3.0 names are: `ui` and `text` where an accessibility tree can be
+read, `observe` and `wait` wherever there is a tree or a screenshot
+to observe with, `screen-changes` where screenshots work, `actions`
+where input is available, and `ui-click` where input and a tree both
+are. No `ui` on a Wayland session without AT-SPI, no `actions` where
+input itself is unavailable.
+
+### `GET /observe?max_chars=3000` — start here
+
+One call that decides how this screen can be looked at. The default
+answer is plain text (`text/plain`), first line the mode:
+
+```
+mode: ui
+# ui a1b2c3d4e5f6 3 elements source=uia
+w1 "Save changes?" app=notepad [400,300,480,200] active
+  e2 button "Yes" @640,450 [580,430,120,40]
+```
+
+```
+mode: screenshot-needed
+reason: the window exposes almost no accessibility elements …
+w1 "Game" app=game [0,0,1920,1080] active
+hint: GET /screenshot?preview=1 first, then /screenshot?region=x,y,w,h …
+```
+
+`ui` means the text below is a real description; `screenshot-needed`
+means it would not be, so take a picture (`?preview=1` or a region
+first) instead of trusting an empty tree. A machine that cannot read
+elements at all is `screenshot-needed` here, not an error — that is
+exactly the case this endpoint routes around. `max_chars` caps the
+text (default 3000, truncated at a line boundary with a marker);
+`scope` and `max` work as on `/ui`.
+
+`?format=json` returns `{"mode":"ui","hash":…,"source":…,"count":…,
+"ui":"# ui …"}` — the tree is the same short text, in the `ui` field,
+without the `mode:` line — or `{"mode":"screenshot-needed","reason":…,
+"windows":[{"id","title","app","rect","active"}],"hint":…}`.
+
+### `GET /ui` — windows and elements as short text
+
+Query: `scope=active|all` (default `active`), `max=200` elements,
+`interactive=0|1` (1 = only things that can be clicked or typed into),
+`format=text|json`, `since=<hash>`.
+
+Text format, one element per line — id, role, name, `@x,y` centre to
+click, `[x,y,w,h]` rectangle, all in absolute screen pixels:
+
+```
+# ui a1b2c3d4e5f6 3 elements source=uia
+w1 "Save changes?" app=notepad [400,300,480,200] active
+  e1 text "Save changes to note.txt?" @630,360 [430,340,400,40]
+  e2 button "Yes" @640,450 [580,430,120,40]
+  e3 button "No" @770,450 [710,430,120,40]
+```
+
+A line may end with a state word, `disabled`, and/or `value="…"`
+(password fields show `[password]`, never the value). Truncation and
+collection limits are said in `#` lines, never silent.
+
+The hash identifies this exact view (same scope/limits, same elements).
+Send it back as `since=` and, if nothing moved, the whole answer is:
+
+```
+unchanged a1b2c3d4e5f6
+```
+
+`format=json` returns `{"changed":true,"hash":…,"source":…,"scope":…,
+"count":…,"windows":[{"id","title","app","rect","active","elements":
+[{"id","role","name","rect","center","enabled", …}]}]}` (an unchanged
+`since=` is `{"changed":false,"hash":…}`) — more tokens than the text,
+for programs that would rather not parse lines.
+
+Element ids (`e2`) belong to the last snapshot the agent took, held in
+memory only, and stay clickable for **120 seconds**. After that — or
+with no snapshot yet, or a `hash` that is not the stored snapshot's —
+an id click is a 409 telling the caller to look again: clicking where
+a button was five minutes ago is how an assistant clicks the wrong
+thing confidently. Restarting the agent forgets the snapshot.
+
+### `POST /ui/click` — click by name or id, no coordinates
+
+```json
+{"name":"Yes"}                          {"name":"Save","role":"button","scope":"all"}
+{"id":"e2"}
+→ {"ok":true,"clicked":{"id":"e2","role":"button","name":"Yes","center":[640,450]},"hash":"a1b2c3d4e5f6"}
+```
+
+- **404** — no such element now. The screen moved on; observe again.
+- **409** — several elements match a name. The error carries
+  `candidates` (up to 10, each `{"id","role","name","center","window"}`,
+  plus `"enabled":false` when disabled) and the snapshot `hash`, so the
+  caller can narrow with `role` or click a candidate id without looking
+  at the screen again — those ids work, because the fresh tree the name
+  was looked up in is now the stored snapshot. The agent never guesses
+  which "Save" was meant. Exact names (case-insensitive) win over
+  partial ones, so "Save" beside "Save as…" is not ambiguous.
+- **409** — the element is **disabled**. The agent says so instead of
+  clicking a greyed-out button and reporting success.
+- **409** — an id with no snapshot, a snapshot older than 120 seconds,
+  or a mismatched `hash` (above).
+
+A name is always looked up in a fresh tree; optional fields are `role`,
+`scope`, `exact`, `button` and `count`, as on `/mouse/click`. Give `id`
+or `name`, not both.
+
+### `GET /text?scope=active&max_chars=4000`
+
+The readable text on screen, plain `text/plain` — for reading a dialog,
+a document or an error, when positions and ids do not matter.
+
+### `GET /screen/changes` — did anything move, and where?
+
+```json
+{"changed":false}
+{"changed":true,"percent":2.3,"regions":[[400,300,480,200]],"bounds":[400,300,480,200]}
+{"changed":false,"baseline_set":true,"note":"no earlier frame to compare with; …"}
+```
+
+Compared with the previous frame the agent kept for this purpose
+(tile hashes only, never the frame; every screenshot also becomes the
+baseline, being the last frame the client has seen), and the frame
+just captured then becomes the new baseline — so a second call after a
+change says unchanged instead of reporting the same dialog for ever.
+With no earlier frame at all the answer is `baseline_set`, honestly:
+nothing can be said about change yet, and the next call can. This answers "is it done yet?" and
+"which corner is worth a picture?" (`regions`/`bounds` feed straight
+into `?region=`) for a handful of tokens instead of a screenshot.
+
+### `GET /screenshot` — smaller pictures
+
+- `?region=x,y,w,h` — only that rectangle of the virtual screen.
+- `?preview=1` — the whole screen, downscaled small: enough to see
+  where you are, not to read fine print.
+- `?max_width=1600` — as before.
+
+Headers, exactly: `X-Screen-Width/Height/X/Y` always describe **the
+whole virtual screen**, region or not. `X-Image-Width/Height` is the
+PNG, and `X-Image-Origin-X/Y` is where the image's top-left corner
+sits on the virtual screen (the screen origin normally, the region's
+clipped corner for a region shot). A region shot additionally carries
+`X-Region-X/Y/Width/Height`: the rectangle actually sent, after
+clipping at the screen edge (a region wholly outside the screen is a
+400). That is what lets a client turn a pixel seen in a region image
+back into the exact screen pixel, with no arithmetic for the AI —
+origin plus pixel × (region size ÷ image size). `preview=1` is about
+640 pixels wide; `max_width` combines with either.
+
+### `POST /wait` — the PC waits, the AI does not poll
+
+```json
+{"text":"Done","timeout":60}     {"window":"Installer","timeout":30}
+{"element":"Finish","timeout":30}  {"changed":true,"timeout":30}
+→ {"found":true,"waited_ms":1200, …}   or   {"found":false,"waited_ms":30000,"timeout":30}
+```
+
+The agent checks on the PC and answers once, when the thing appears or
+the timeout runs out. `found:false` is a normal answer, not an error.
+This replaces the screenshot-every-few-seconds loop, which was the
+single most expensive habit this protocol allowed. Exactly one
+condition per call; `timeout` defaults to 30 seconds and is capped at
+**120** (a client that wants longer asks again, visibly), `poll`
+0.05–5 s, default 0.5. A found element/window comes back small
+(`element` as on `/ui/click`, plus `hash`; `matches` counts extra
+matches when there were several), `changed` carries the
+`/screen/changes` answer. Window waits look at all windows, text and
+element waits at the active one unless `scope` says otherwise.
+
+### `POST /actions` — many actions, one call, one look
+
+```json
+{"actions":[
+   {"do":"click","name":"Yes"},
+   {"do":"wait","text":"Done","timeout":60},
+   {"do":"type","text":"হ্যালো"},
+   {"do":"key","key":"enter"}],
+ "return":"ui", "stop_on_error":true}
+→ {"ok":true,"results":[{"i":0,"ok":true,"clicked":{…}},{"i":1,"ok":true,"waited_ms":1200,…}, …],"ui":"# ui …","hash":"…"}
+```
+
+`do` is one of `click` (`name`/`id`, or `x`,`y`; optional `button`,
+`count`, `role`, `scope`), `type` (`text`), `key` (`key`, `modifiers`),
+`scroll` (`x`,`y`,`amount`), `move` (`x`,`y`), `drag`
+(`x1`,`y1`,`x2`,`y2`), `open` (`target`), `wait` (as `/wait`), `sleep`
+(`ms`, at most 10000; `seconds` is accepted too under the same cap,
+because half the world writes it that way) — otherwise the same fields
+as the single-action endpoints. `command` and `screenshot` are refused
+in a batch: commands keep their own door, with the owner's own switch
+and audit line, and a base64 picture costs more than it saves.
+`return` is `ui` (the tree after the actions, with its `hash`),
+`changes`, or `none` (the default); a failed final look is
+`ui_error`/`changes_error`, not a lost batch.
+
+Limits a client cannot talk its way past: at most **50 actions**, and
+**180 seconds** of wall clock for the whole batch (waits and sleeps are
+cut at the deadline). The answer is 200 even when a step failed,
+because the batch is what was asked for: each result is
+`{"i":<index>,"ok":true, …}` — a click adds `clicked`, a type `chars`
+(never the text), a wait `waited_ms` and what it found — or
+`{"i":…,"ok":false,"status":…,"error":…, …}`, extra error fields like
+`candidates` included. A timed-out wait is a failed step (408), so with
+`stop_on_error` (the default) "wait for the dialog, then click Yes"
+does the obvious thing; `results` says exactly how far it got, and a
+batch is never silently replayed, here or by the client.
+
+### Honest limits
+
+- **Canvas, games, video, and text inside an image** are not in any
+  accessibility tree. `/observe` says `screenshot-needed` rather than
+  pretending; a region screenshot is the answer, and there is no OCR
+  in this project.
+- **Some apps expose a partial tree** — parts of Chrome and other
+  Electron/custom-drawn apps, older programs, anything that draws its
+  own widgets. Names can be missing or unhelpful. Text first is a
+  default, not a promise.
+- **Wayland** keeps its limits below: no synthetic input, and screen
+  description only as far as the session honestly allows.
+- A hash says the *tree* is unchanged, not that every pixel is (a
+  video playing inside an unchanged window is still `unchanged`).
+  `/screen/changes` is the pixel question.
 
 ## Platforms
 
@@ -68,7 +318,8 @@ plus 501 when this machine's session honestly cannot do the thing — see Waylan
 
 - Visible console window with a clear banner; Ctrl+C or closing it stops
   access immediately. A `PAUSED` file in the state directory makes every
-  action endpoint return 403 until removed (health/info still answer).
+  endpoint except health/info return 403 until removed — reading the
+  screen included, for the reason given above.
 - Audit log (JSON lines) of every action: time, peer IP, action, outcome.
   Typed text is logged only as a character count. Tokens/codes never logged.
 - Commands are **off by default**; the owner enables them during install or
@@ -79,4 +330,6 @@ plus 501 when this machine's session honestly cannot do the thing — see Waylan
   installer, as a normal visible Startup shortcut they can delete.
 - Coordinates are absolute virtual-screen pixels. If a screenshot was
   downscaled, the client must scale click coordinates back using the
-  X-Screen-* / X-Image-* headers.
+  headers: X-Image-Origin-* plus pixel x (captured size / image size),
+  where the captured size is X-Region-* for a region shot and
+  X-Screen-* otherwise.

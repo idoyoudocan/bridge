@@ -52,6 +52,26 @@ in the image and let the client convert it::
 
 ``--from-image`` works the same way for move / scroll / drag.
 Without it, coordinates are absolute virtual-screen pixels.
+
+Token-efficient first (for an AI assistant)
+-------------------------------------------
+A screenshot is the expensive way to look at a screen, and most of the
+time it is also the least exact.  Since 0.3.0 the cheap path is::
+
+    bridge.py observe            # UI as short text, or "screenshot-needed"
+    bridge.py click-name "Yes"   # by name, no coordinates at all
+    bridge.py ui --since         # "unchanged <hash>" if nothing moved
+    bridge.py wait --text "Done" --timeout 60   # the PC waits, not you
+    bridge.py batch actions.json --return ui    # many actions, one call
+
+Take a picture only when the UI tree cannot answer (canvas, games, text
+inside an image), and then take the smallest one that can:
+``screenshot --preview`` to see where you are, ``screenshot
+--region x,y,w,h`` to read one corner.  See docs/AI-GUIDE.md.
+
+Output of these commands is deliberately terse: the server's short text
+or one line of compact JSON, no commentary.  Every line this client
+prints is a line an AI pays tokens to read.
 """
 
 from __future__ import annotations
@@ -62,12 +82,13 @@ import http.client
 import ipaddress
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "0.3.0"
 DEFAULT_PORT = 8765
 DEFAULT_TAILNET_PROXY_PORT = 3130
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
@@ -405,8 +426,16 @@ class Client:
         if status >= 400:
             message = ""
             try:
-                message = str(json.loads(data.decode("utf-8", "replace"))
-                              .get("error", ""))
+                payload = json.loads(data.decode("utf-8", "replace"))
+                message = str(payload.get("error", ""))
+                # Keep the useful rest: a 409 from /ui/click carries the
+                # elements that matched, and that list is exactly what
+                # the caller needs to pick one -- dropping it would force
+                # another whole look at the screen.
+                extra = {k: v for k, v in payload.items() if k != "error"}
+                if extra:
+                    message += "\n" + json.dumps(
+                        extra, ensure_ascii=False, separators=(",", ":"))
             except (json.JSONDecodeError, AttributeError):
                 message = data.decode("utf-8", "replace").strip()[:300]
             raise BridgeError(self._explain(status, message, path))
@@ -428,6 +457,13 @@ class Client:
                     "('Techseba Bridge - Pause' on the desktop). Health and "
                     "info still answer while paused; actions wait until the "
                     "owner resumes it.")
+        elif status == 409 and path.startswith("/ui/click"):
+            hint = ("\nSeveral elements match that name. Narrow it with "
+                    "--role, or click one of the ids above:  "
+                    "bridge.py click-id e12")
+        elif status == 404 and path.startswith("/ui/click"):
+            hint = ("\nNo such element now -- the screen may have moved on. "
+                    "Look again cheaply:  bridge.py observe")
         elif status == 409:
             hint = "\nUse --overwrite if replacing the file is really intended."
         elif status == 413:
@@ -444,6 +480,10 @@ class Client:
     def post_json(self, path: str, payload: dict, auth: bool = True):
         _, _, data = self.request("POST", path, json_body=payload, auth=auth)
         return _decode_json(data, path) if data.strip() else {"ok": True}
+
+    def get_text(self, path: str, auth: bool = True) -> tuple[dict, str]:
+        _, headers, data = self.request("GET", path, auth=auth)
+        return headers, data.decode("utf-8", "replace")
 
 
 def _decode_json(data: bytes, path: str):
@@ -727,11 +767,32 @@ def cmd_info(args) -> int:
     return 0
 
 
+def parse_region(value: str) -> tuple[int, int, int, int]:
+    """``x,y,w,h`` in screen pixels; a clear error, never a guess."""
+    parts = [p.strip() for p in value.replace(" ", ",").split(",") if p.strip()]
+    try:
+        x, y, w, h = (int(p) for p in parts)
+    except (ValueError, TypeError):
+        raise BridgeError(
+            f"Cannot understand --region {value!r}: expected x,y,w,h in "
+            "screen pixels, e.g. --region 100,200,600,400") from None
+    if w <= 0 or h <= 0:
+        raise BridgeError(f"--region {value!r}: width and height must be "
+                          "positive")
+    return x, y, w, h
+
+
 def cmd_screenshot(args) -> int:
     name, _, client = client_for(args)
-    path = "/screenshot"
+    query = {}
+    region = parse_region(args.region) if getattr(args, "region", None) else None
+    if region:
+        query["region"] = ",".join(str(n) for n in region)
+    if getattr(args, "preview", False):
+        query["preview"] = "1"
     if args.max_width:
-        path += "?" + urllib.parse.urlencode({"max_width": args.max_width})
+        query["max_width"] = args.max_width
+    path = "/screenshot" + ("?" + urllib.parse.urlencode(query) if query else "")
     _, headers, data = client.request("GET", path)
     if not data.startswith(b"\x89PNG"):
         raise BridgeError(f"The PC sent {len(data)} bytes that are not a PNG.")
@@ -755,6 +816,23 @@ def cmd_screenshot(args) -> int:
         "image_width": header("x-image-width"),
         "image_height": header("x-image-height"),
     }
+    # A region shot must map back to the region, not the whole screen.
+    # The protocol: X-Screen-* always describe the whole virtual screen,
+    # X-Region-* (region shots only) the rectangle actually sent, after
+    # clipping, and X-Image-Origin-* where the image's top-left sits.
+    # So X-Region-* win for the mapping; the full screen is kept aside.
+    if header("x-region-width") is not None:
+        meta["full_screen"] = {k: meta[k] for k in
+                               ("screen_width", "screen_height",
+                                "screen_x", "screen_y")}
+        meta["screen_width"] = header("x-region-width")
+        meta["screen_height"] = header("x-region-height")
+        meta["screen_x"] = header("x-region-x", 0)
+        meta["screen_y"] = header("x-region-y", 0)
+    if region:
+        meta["region"] = list(region)
+    if getattr(args, "preview", False):
+        meta["preview"] = True
     if None in (meta["screen_width"], meta["screen_height"],
                 meta["image_width"], meta["image_height"]):
         print(f"Saved {out} ({len(data)} bytes), but the agent sent no "
@@ -764,13 +842,12 @@ def cmd_screenshot(args) -> int:
     meta["scale"] = meta["screen_width"] / meta["image_width"]
     sidecar_path(out).write_text(json.dumps(meta, indent=2) + "\n",
                                  encoding="utf-8")
-    print(f"Saved {out} ({len(data)} bytes) + {sidecar_path(out).name}")
-    print(f"Screen {meta['screen_width']}x{meta['screen_height']} at "
-          f"({meta['screen_x']}, {meta['screen_y']}); "
-          f"image {meta['image_width']}x{meta['image_height']}; "
-          f"scale {meta['scale']:.4g} screen px per image px")
-    print(f"Click what you see, no arithmetic:  "
-          f"bridge.py click --from-image {out} <image-x> <image-y>")
+    # One line: an AI reads this, and the sidecar holds the rest.
+    # Click what you see with:  bridge.py click --from-image FILE <x> <y>
+    print(f"{out} image {meta['image_width']}x{meta['image_height']} "
+          f"of {meta['screen_width']}x{meta['screen_height']} "
+          f"at ({meta['screen_x']},{meta['screen_y']}) "
+          f"scale {meta['scale']:.4g}")
     return 0
 
 
@@ -939,19 +1016,265 @@ def cmd_log(args) -> int:
 
 
 # --------------------------------------------------------------------------
+# Token-efficient commands (0.3.0): look with text, act by name, let the
+# PC do the waiting, and send many actions in one call.
+#
+# Output rule for everything below: the server's own short text exactly
+# as sent, or one line of compact JSON.  No headings, no commentary, no
+# "successfully" -- the reader is usually an AI paying per token.
+# --------------------------------------------------------------------------
+
+_UI_HASH = re.compile(r"^(?:#\s*ui|unchanged)\s+(\S+)", re.MULTILINE)
+
+
+def _emit(text: str) -> None:
+    """Print server text verbatim, with exactly one trailing newline."""
+    sys.stdout.write(text if text.endswith("\n") or not text else text + "\n")
+
+
+def _compact(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _print_result(result) -> None:
+    """One line of compact JSON, plus any UI text as real text.
+
+    A UI tree escaped inside JSON (``\\n`` everywhere) costs more tokens
+    and reads worse than the tree itself, so a multi-line ``ui``/``text``
+    field is printed after the JSON, verbatim.
+    """
+    if not isinstance(result, dict):
+        print(_compact(result))
+        return
+    result = dict(result)
+    blocks = []
+    for key in ("ui", "text", "observation"):
+        value = result.get(key)
+        if isinstance(value, str) and "\n" in value:
+            blocks.append(result.pop(key))
+    if result:
+        print(_compact(result))
+    for block in blocks:
+        _emit(block)
+
+
+# -- remembering the last UI hash -----------------------------------------
+# One small file beside the profiles: {"<device>|<query>": "<hash>"}.
+# A hash is not a secret and losing the file costs one full UI fetch, so
+# every failure here is silent.  The query is part of the key on purpose:
+# the hash of the active window must never be offered as the hash of all
+# windows, or a real change could be answered "unchanged".
+
+def _hashes_path() -> Path:
+    return profiles_path().parent / "ui-hashes.json"
+
+
+def _remembered_hash(key: str) -> str | None:
+    try:
+        return json.loads(_hashes_path().read_text(encoding="utf-8")).get(key)
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return None
+
+
+def _remember_hash(key: str, value: str | None) -> None:
+    if not value:
+        return
+    try:
+        path = _hashes_path()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if data.get(key) == value:
+            return
+        data[key] = value
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False) + "\n",
+                        encoding="utf-8")
+    except OSError:
+        pass  # a read-only config must not break the command
+
+
+def _hash_in(text: str) -> str | None:
+    match = _UI_HASH.search(text or "")
+    return match.group(1) if match else None
+
+
+def cmd_ui(args) -> int:
+    name, _, client = client_for(args)
+    scope = "all" if args.all else "active"
+    query = {"scope": scope, "max": args.max,
+             "interactive": "1" if args.interactive else "0",
+             "format": "json" if args.json else "text"}
+    key = f"{name}|ui|{scope}|{args.max}|{query['interactive']}"
+    since = args.since
+    if since == "auto":
+        since = _remembered_hash(key)   # nothing remembered: just fetch
+    if since:
+        query["since"] = since
+    _, body = client.get_text("/ui?" + urllib.parse.urlencode(query))
+    found = _hash_in(body)
+    if found is None and args.json:
+        try:
+            payload = json.loads(body)
+            found = payload.get("hash") or payload.get("ui_hash")
+        except (json.JSONDecodeError, AttributeError):
+            pass
+    _remember_hash(key, found if isinstance(found, str) else None)
+    _emit(body)
+    return 0
+
+
+def cmd_observe(args) -> int:
+    _, _, client = client_for(args)
+    _, body = client.get_text("/observe?" + urllib.parse.urlencode(
+        {"max_chars": args.max_chars}))
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        _emit(body)                     # plain UI text
+        return 0
+    if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+        # The tree already says what it is ("# ui <hash> ..."); a JSON
+        # wrapper around it would only add tokens.
+        _emit(payload["text"])
+    else:
+        _print_result(payload)          # e.g. {"mode":"screenshot-needed",...}
+    return 0
+
+
+def cmd_text(args) -> int:
+    _, _, client = client_for(args)
+    _, body = client.get_text("/text?" + urllib.parse.urlencode(
+        {"scope": "all" if args.all else "active",
+         "max_chars": args.max_chars}))
+    _emit(body)
+    return 0
+
+
+def cmd_click_name(args) -> int:
+    _, _, client = client_for(args)
+    payload = {"name": " ".join(args.name),
+               "scope": "all" if args.all else "active"}
+    if args.role:
+        payload["role"] = args.role
+    _print_result(client.post_json("/ui/click", payload))
+    return 0
+
+
+def cmd_click_id(args) -> int:
+    _, _, client = client_for(args)
+    _print_result(client.post_json("/ui/click", {"id": args.id}))
+    return 0
+
+
+def cmd_changes(args) -> int:
+    _, _, client = client_for(args)
+    _print_result(client.get_json("/screen/changes"))
+    return 0
+
+
+def cmd_wait(args) -> int:
+    # --timeout here is how long the PC waits; the HTTP request must
+    # outlive it, or the client would hang up on its own wait.
+    wait_for = args.timeout
+    args.timeout = wait_for + 15
+    _, _, client = client_for(args)
+    if args.changed:
+        payload = {"changed": True}
+    elif args.text:
+        payload = {"text": args.text}
+    elif args.window:
+        payload = {"window": args.window}
+    else:
+        payload = {"element": args.element}
+    payload["timeout"] = int(wait_for) if float(wait_for).is_integer() \
+        else wait_for
+    result = client.post_json("/wait", payload)
+    _print_result(result)
+    # Not found is a real answer, printed above -- and a non-zero exit,
+    # so `wait --text Done && next-step` does the obvious thing.
+    return 0 if isinstance(result, dict) and result.get("found") else 1
+
+
+def _batch_request_timeout(actions: list) -> float:
+    """Outlive the waits and sleeps inside the batch, plus room to work."""
+    total = 30.0
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        if action.get("do") == "wait":
+            total += float(action.get("timeout") or 30)
+        elif action.get("do") == "sleep":
+            total += float(action.get("seconds") or action.get("timeout")
+                           or 0) + float(action.get("ms") or 0) / 1000
+    return total
+
+
+def cmd_batch(args) -> int:
+    if args.json:
+        raw, where = args.json, "--json"
+    elif args.file and args.file != "-":
+        path = Path(args.file).expanduser()
+        try:
+            raw, where = path.read_text(encoding="utf-8"), str(path)
+        except OSError as exc:
+            raise BridgeError(f"Cannot read batch file {path}: {exc}") from exc
+    else:
+        raw, where = sys.stdin.read(), "stdin"
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise BridgeError(
+            f"Batch from {where} is not JSON ({exc}). Expected a list like "
+            '[{"do":"click","name":"Yes"},{"do":"wait","text":"Done"}] '
+            'or {"actions":[...],"return":"ui"}') from None
+    if isinstance(payload, list):
+        payload = {"actions": payload}
+    if not isinstance(payload, dict) or not isinstance(
+            payload.get("actions"), list) or not payload["actions"]:
+        raise BridgeError(
+            f"Batch from {where} has no actions. Expected a non-empty list "
+            'of {"do": ...} steps, or {"actions":[...]}')
+    if args.return_mode:
+        payload["return"] = args.return_mode
+    payload.setdefault("return", "ui")
+    if args.continue_on_error:
+        payload["stop_on_error"] = False
+    else:
+        payload.setdefault("stop_on_error", True)
+
+    if not args.timeout:
+        args.timeout = _batch_request_timeout(payload["actions"])
+    _, _, client = client_for(args)
+    result = client.post_json("/actions", payload)
+    _print_result(result)
+    if isinstance(result, dict) and (
+            result.get("ok") is False or result.get("error")
+            or any(isinstance(step, dict)
+                   and (step.get("ok") is False or step.get("error"))
+                   for step in result.get("results") or [])):
+        return 1
+    return 0
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--device", metavar="NAME",
-                        help="paired PC to use (default: the remembered one)")
-    common.add_argument("--proxy", metavar="URL",
-                        help="HTTP CONNECT proxy, e.g. http://host:3130. "
-                             "Normally unnecessary: direct is tried first, "
-                             "then the tailnet proxy derived from HTTPS_PROXY")
-    common.add_argument("--no-proxy", action="store_true",
-                        help="direct connection only, never a proxy")
+    base = argparse.ArgumentParser(add_help=False)
+    base.add_argument("--device", metavar="NAME",
+                      help="paired PC to use (default: the remembered one)")
+    base.add_argument("--proxy", metavar="URL",
+                      help="HTTP CONNECT proxy, e.g. http://host:3130. "
+                           "Normally unnecessary: direct is tried first, "
+                           "then the tailnet proxy derived from HTTPS_PROXY")
+    base.add_argument("--no-proxy", action="store_true",
+                      help="direct connection only, never a proxy")
+    common = argparse.ArgumentParser(add_help=False, parents=[base])
     common.add_argument("--timeout", type=float, metavar="SECONDS",
                         help="request timeout (default 30)")
 
@@ -975,10 +1298,16 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Typical first run:\n"
                "  bridge.py pair pc2 100.101.102.103 K7QX-4M2P\n"
                "  bridge.py info\n"
-               "  bridge.py screenshot -o shot.png\n"
-               "  bridge.py click --from-image shot.png 412 288\n"
-               "  bridge.py type \"হ্যালো\"   &&   bridge.py key enter\n"
-               "  bridge.py open https://example.com\n",
+               "Cheap way to work (an AI pays per token -- docs/AI-GUIDE.md):\n"
+               "  bridge.py observe                 # UI as short text\n"
+               "  bridge.py click-name \"Yes\"        # no coordinates\n"
+               "  bridge.py wait --text Done        # the PC waits\n"
+               "  bridge.py ui --since              # 'unchanged' if still\n"
+               "  bridge.py batch steps.json --return ui\n"
+               "A picture only when text cannot answer, smallest first:\n"
+               "  bridge.py screenshot --preview -o shot.png\n"
+               "  bridge.py screenshot --region 100,200,600,400 -o part.png\n"
+               "  bridge.py click --from-image shot.png 412 288\n",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version",
                         version=f"techseba-bridge client {VERSION}")
@@ -1018,9 +1347,103 @@ def build_parser() -> argparse.ArgumentParser:
                        help="hostname, screen, capabilities")
     p.set_defaults(func=cmd_info)
 
-    p = sub.add_parser("screenshot", parents=[common],
-                       help="save a PNG + .json sidecar for --from-image")
+    # -- token-efficient: text first, pictures last ----------------------
+    p = sub.add_parser("observe", parents=[common],
+                       help="look at the screen cheaply: the UI as short "
+                            "text, or screenshot-needed when text cannot "
+                            "describe it. Start here")
+    p.add_argument("--max-chars", type=int, default=3000, metavar="N")
+    p.set_defaults(func=cmd_observe)
+
+    p = sub.add_parser("ui", parents=[common],
+                       help="windows and elements as short text, with ids "
+                            "(e12), names and positions")
+    p.add_argument("--all", action="store_true",
+                   help="all windows (default: the active one)")
+    p.add_argument("--interactive", action="store_true",
+                   help="only things that can be clicked or typed into")
+    p.add_argument("--max", type=int, default=200, metavar="N",
+                   help="at most this many elements (default 200)")
+    p.add_argument("--json", action="store_true",
+                   help="JSON instead of the shorter text")
+    p.add_argument("--since", nargs="?", const="auto", metavar="HASH",
+                   help="answer 'unchanged <hash>' if the UI still has "
+                        "this hash. With no value (or 'auto') the hash "
+                        "remembered from your last look at the same view "
+                        "is used")
+    p.set_defaults(func=cmd_ui)
+
+    p = sub.add_parser("text", parents=[common],
+                       help="the readable text on screen, plain")
+    p.add_argument("--all", action="store_true",
+                   help="all windows (default: the active one)")
+    p.add_argument("--max-chars", type=int, default=4000, metavar="N")
+    p.set_defaults(func=cmd_text)
+
+    p = sub.add_parser("click-name", parents=[common],
+                       help="click an element by its name, e.g. "
+                            "click-name \"Yes\" -- no coordinates")
+    p.add_argument("name", nargs="+", help="element name, as shown by ui")
+    p.add_argument("--role", metavar="ROLE",
+                   help="button, link, edit, ... when a name matches "
+                        "several things")
+    p.add_argument("--all", action="store_true",
+                   help="search all windows (default: the active one)")
+    p.set_defaults(func=cmd_click_name)
+
+    p = sub.add_parser("click-id", parents=[common],
+                       help="click an element id from ui/observe, e.g. e12")
+    p.add_argument("id")
+    p.set_defaults(func=cmd_click_id)
+
+    p = sub.add_parser("changes", parents=[common],
+                       help="did the screen change since the last look? "
+                            "Percent and regions, no picture")
+    p.set_defaults(func=cmd_changes)
+
+    p = sub.add_parser("wait", parents=[base],
+                       help="let the PC wait for text / a window / an "
+                            "element / any change, instead of polling "
+                            "with screenshots. Exit 1 if it never came")
+    what = p.add_mutually_exclusive_group(required=True)
+    what.add_argument("--text", metavar="TEXT", help="text appears on screen")
+    what.add_argument("--window", metavar="TITLE", help="a window appears")
+    what.add_argument("--element", metavar="NAME", help="an element appears")
+    what.add_argument("--changed", action="store_true",
+                      help="the screen changes at all")
+    p.add_argument("--timeout", type=float, default=30, metavar="SECONDS",
+                   help="how long the PC waits (default 30)")
+    p.set_defaults(func=cmd_wait)
+
+    p = sub.add_parser("batch", parents=[common],
+                       help="many actions in one call, then one look. "
+                            "JSON list of {\"do\":\"click\"|\"type\"|\"key\"|"
+                            "\"scroll\"|\"move\"|\"drag\"|\"open\"|\"wait\"|"
+                            "\"sleep\", ...}")
+    p.add_argument("file", nargs="?",
+                   help="JSON file; '-' or nothing reads stdin")
+    p.add_argument("--json", metavar="JSON",
+                   help="the JSON itself, instead of a file")
+    p.add_argument("--return", dest="return_mode",
+                   choices=("ui", "changes", "none"),
+                   help="what to send back after the actions "
+                        "(default ui, or whatever the JSON said)")
+    p.add_argument("--continue-on-error", action="store_true",
+                   help="keep going after a failed step "
+                        "(default: stop there)")
+    p.set_defaults(func=cmd_batch)
+
+    p = sub.add_parser("screenshot", aliases=["shot"], parents=[common],
+                       help="save a PNG + .json sidecar for --from-image. "
+                            "The expensive way to look: try observe first, "
+                            "then --preview or --region")
     p.add_argument("-o", "--output", metavar="FILE.PNG")
+    p.add_argument("--region", metavar="X,Y,W,H",
+                   help="only this rectangle of the screen, in screen "
+                        "pixels -- usually all you need to read")
+    p.add_argument("--preview", action="store_true",
+                   help="small whole-screen picture: enough to see where "
+                        "you are, far cheaper than full size")
     p.add_argument("--max-width", type=int, metavar="PX",
                    help="ask the PC to downscale to at most this width "
                         "(e.g. 1600); --from-image still clicks exactly")

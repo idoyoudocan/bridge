@@ -87,10 +87,13 @@ and everything works; no re-setup needed.
 ### Assistant side (Linux)
 ```bash
 python3 client/bridge.py pair pc2 100.101.102.103:8765 K7QX-4M2P
-python3 client/bridge.py screenshot -o shot.png --max-width 1600
-python3 client/bridge.py click --from-image shot.png 412 288
+python3 client/bridge.py observe              # the screen as short text
+python3 client/bridge.py click-name "Yes"     # by name, no coordinates
+python3 client/bridge.py wait --text "Done"   # the PC waits, not the AI
+python3 client/bridge.py batch steps.json --return ui
+python3 client/bridge.py screenshot --region 400,300,480,200 -o part.png
+python3 client/bridge.py click --from-image part.png 120 75
 python3 client/bridge.py type "হ্যালো বন্ধু"
-python3 client/bridge.py key enter
 python3 client/bridge.py open https://example.com
 python3 client/bridge.py ls
 python3 client/bridge.py download "C:\Users\me\report.pdf" ./report.pdf
@@ -98,24 +101,108 @@ python3 client/bridge.py log
 ```
 Direct tailnet or CONNECT proxy is figured out automatically — no forwarder
 process to keep alive. Screenshot coordinates convert themselves via a
-sidecar file, multi-monitor origins included.
+sidecar file, multi-monitor origins and region shots included.
+
+## টোকেন-সাশ্রয়ী / Token-efficient by design
+
+The client here is an AI, and an AI pays for every token it reads. The
+obvious way to drive a PC — screenshot, guess where the button is,
+click, screenshot again to check, screenshot every few seconds while
+something installs — is also the most expensive and the least exact.
+Since 0.3.0 the PC describes itself in short text (Windows UI
+Automation / Linux AT-SPI), acts on elements by name, does the waiting
+itself, and runs many actions in one call:
+
+```
+# ui a1b2c3d4e5f6 3 elements source=uia
+w1 "Save changes?" app=notepad [400,300,480,200] active
+  e2 button "Yes" @640,450 [580,430,120,40]
+  e3 button "No" @770,450 [710,430,120,40]
+```
+
+**The numbers, honestly.** Image tokens depend on the model and the
+size it is fed: a full desktop screenshot is commonly **~1,000–2,000+
+image tokens** on models that charge by size, and a flat few hundred
+on a few that don't — so treat this table as ranges under those
+assumptions, not a promise. Text is counted from the actual format
+above (~12–18 tokens per element line, plus tool-call overhead).
+Screenshots also stay in the conversation, filling context long after
+they were useful; prompt caching may make them cheaper to re-read, not
+smaller.
+
+| Looking / acting | Rough cost |
+|---|---|
+| Full screenshot, every time | ~1,000–2,000+ tokens each, and it stays in context |
+| `observe` / `ui`, a dialog | ~60–100 |
+| `ui`, a busy window (~30 elements) | a few hundred (~300–600); `--interactive` less |
+| `ui --since`, nothing moved | `unchanged a1b2c3d4e5f6` — ~10 |
+| `changes` | ~10–40, with the rectangle worth picturing |
+| `wait` for a 2-minute installer | **one** call, ~20 — polling every 5 s is 24 screenshots |
+| `batch`, 5 known steps | **one** call and one final look, no looks in between |
+| `screenshot --preview` / `--region` | a fraction of full size, when a picture is really needed |
+
+A real example — *click "Yes" on a dialog*:
+
+- **Before:** screenshot (~1,000–2,000+) + working out coordinates +
+  click + screenshot to verify (~1,000–2,000+) ≈ **2,500–4,500 tokens**,
+  and a mis-click starts it again.
+- **Now:** `observe` (~60–100) + `click-name "Yes"` (~20) + `ui --since`
+  or `changes` (~10–40) ≈ **100–200 tokens** — and the PC clicked the
+  element itself, so there was no coordinate to get wrong. On a busy
+  screen the same job is a few hundred, still several times less; on a
+  model with flat, cheap images the gap is smaller and the exactness
+  and speed are the win.
+
+The endpoints alone save nothing; the order of using them does.
+[docs/AI-GUIDE.md](docs/AI-GUIDE.md) is that order, written for the
+assistant: observe first, click by name, wait instead of polling,
+batch known steps, smallest picture last.
+
+**Limits, plainly:** canvas, games, video and text inside an image are
+not in any accessibility tree (no OCR here) — `observe` says
+`screenshot-needed` instead of pretending. Parts of Chrome and other
+Electron or custom-drawn apps expose only a partial tree. Wayland
+still blocks synthetic input. A hash means the *tree* is unchanged,
+not every pixel.
+
+বাংলায় সহজ করে: আগে AI প্রতিবার পুরো স্ক্রিনের ছবি নিত, আন্দাজে ক্লিক করত,
+আবার ছবি নিয়ে দেখত — দামিও, ভুলও হতো। এখন PC নিজেই ছোট লেখায় বলে দেয়
+স্ক্রিনে কী কী আছে, নাম ধরে ক্লিক হয়, অপেক্ষাটা PC-ই করে, আর অনেক কাজ
+এক ডাকে যায়। ছবি লাগে শুধু তখনই, যখন লেখায় বোঝা যায় না — তাও ছোট করে,
+দরকারি কোণাটুকু।
 
 ## কী আছে, কী নেই / What it is and isn't
 
-Is: on-demand PNG screenshots, mouse, keyboard (Unicode), files, optional
-commands, Windows + Ubuntu X11, zero Python dependencies.
+Is: the screen as short text (observe / ui / text), clicking by name,
+waiting on the PC, batched actions, on-demand PNG screenshots (preview,
+region or full), mouse, keyboard (Unicode), files, optional commands,
+Windows + Ubuntu X11, zero Python dependencies.
 
-Isn't: smooth video, sound, lock-screen access (the agent runs in your own
-signed-in session, on purpose), or a cloud service. PC off or asleep = no
-access. There is no relay server of ours, deliberately.
+Isn't: smooth video, sound, OCR, lock-screen access (the agent runs in your
+own signed-in session, on purpose), or a cloud service. PC off or asleep =
+no access. There is no relay server of ours, deliberately.
 
 ## অবস্থা / Status
 
-MVP, built 2026-12-20. Protocol, agent and client are tested end-to-end with
-a fake backend (77 tests). **The Windows and Ubuntu installers and the real
-screen/input backends still need their first run on a real machine** — that
-test is next, with the owner watching. See `docs/DESIGN.md` and
-`docs/PROTOCOL.md`.
+Built 2026-12-20, and no longer only on paper: **the first real run
+happened that same day, 2026-12-20, on the owner's own Windows 11 PC**
+— install, pairing, screenshot and mouse all worked live (the v0.2.1
+re-check paired again and drove the PC without VNC), and everything
+that first setup taught us became the v0.2.0/v0.2.1 fixes: Unblock the
+ZIP first, an honest success check, a taken port explained in Bengali
+with a free one offered, the pairing code big in a proper window with
+a real Copy button, no "Ido" name on other people's PCs, a full
+uninstaller, and no PC-password box at all.
+
+0.3.0 adds the token-efficient protocol above (observe, ui, click by
+name, wait, batch, region/preview screenshots). Honestly, what is and
+is not proven: the protocol, agent and client are tested end-to-end
+against fake/mock backends, but **0.3.0's Windows UI Automation part
+has not run on a real PC yet** — how complete a real tree is, app by
+app, only a real desktop can say — and **the Ubuntu side has not run
+on a real machine at all yet**, installer included. A full clean
+second-PC test is still owed too. See `docs/DESIGN.md`,
+`docs/PROTOCOL.md` and `docs/AI-GUIDE.md`.
 
 ## License
 

@@ -31,6 +31,20 @@ Safety properties, all enforced in this file:
 * No persistence, no hidden window, no service: this file does nothing
   unless the owner runs it.
 
+Since 0.3.0 the agent can also be *read* cheaply, so an AI assistant does
+not have to take a full screenshot to find one button: ``/observe`` (the
+default first call), ``/ui`` (accessibility elements as a few text lines,
+with an ``unchanged`` answer when nothing moved), ``/ui/click`` by name or
+id, ``/text``, ``/screen/changes`` (tile hashes, not pixels), region and
+preview screenshots, server-side ``/wait``, and batched ``/actions``.
+Accessibility comes from what the operating system already ships --
+Windows UI Automation through built-in PowerShell, AT-SPI on Linux where
+present -- never from a new dependency, and a machine that cannot expose
+elements says so and points at the screenshot instead of inventing a tree.
+Password field values are never read, returned or logged.  These reading
+endpoints are behind the same token and the same PAUSED switch as the
+screenshot: pausing means the owner said stop looking, too.
+
 Pure Python 3.10+ standard library, zero Python dependencies, one file.
 The Windows backend uses ctypes (GDI for screenshots, SendInput for
 Unicode typing).  The Linux backend calls the ordinary desktop tools if
@@ -72,7 +86,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 NAME = "techseba-bridge"
 DEFAULT_PORT = 8765
 
@@ -102,6 +116,31 @@ MAX_JSON_BYTES = 1024 * 1024            # JSON request body cap
 MAX_TYPE_CHARS = 20_000                 # one /keyboard/type call
 MAX_COMMAND_TIMEOUT = 600
 DEFAULT_COMMAND_TIMEOUT = 60
+
+# Token-efficient perception (0.3.0).  Every number here is a hard bound a
+# client cannot talk its way past: the point of these endpoints is that an
+# AI assistant can look at the screen cheaply, not that it can ask the
+# owner's PC for an unbounded tree, an unbounded wait, or an unbounded
+# batch of actions.
+UI_DEFAULT_MAX = 200            # elements in one /ui answer
+UI_MAX_ELEMENTS = 1000
+UI_COLLECT_MAX = 2000           # what a backend may gather before filtering
+UI_SNAPSHOT_TTL = 120           # seconds a snapshot's e-ids stay clickable
+UI_NAME_CHARS = 80              # display truncation, names
+UI_VALUE_CHARS = 60             # display truncation, values
+TEXT_DEFAULT_MAX_CHARS = 4000
+OBSERVE_DEFAULT_MAX_CHARS = 3000
+MAX_TEXT_CHARS = 20_000
+SCREEN_TILE_COLS = 16           # change detection grid
+SCREEN_TILE_ROWS = 9
+SCREEN_MAX_REGIONS = 12
+PREVIEW_WIDTH = 640
+WAIT_DEFAULT_TIMEOUT = 30.0
+WAIT_MAX_TIMEOUT = 120.0
+WAIT_DEFAULT_POLL = 0.5
+ACTIONS_MAX = 50                # actions in one batch
+ACTIONS_MAX_SECONDS = 180       # ... and the whole batch's wall clock
+SLEEP_MAX_MS = 10_000
 
 # --------------------------------------------------------------------------
 # Small helpers
@@ -312,6 +351,18 @@ def downscale_bgra(width: int, height: int, bgra: bytes,
         for i, x in enumerate(xs):
             dst[base + i] = src[row + x]
     return new_w, new_h, bytes(out)
+
+
+def crop_bgra(width: int, height: int, bgra: bytes,
+              x: int, y: int, crop_w: int, crop_h: int) -> bytes:
+    """The rectangle (x, y, crop_w, crop_h) of a BGRA frame, frame-relative.
+
+    Callers clamp first; this assumes the rectangle is really inside.
+    """
+    stride = width * 4
+    return b"".join(
+        bgra[(y + row) * stride + x * 4:(y + row) * stride + (x + crop_w) * 4]
+        for row in range(crop_h))
 
 
 def screenshot_png(width: int, height: int, bgra: bytes,
@@ -554,6 +605,11 @@ class BITMAPINFO(ctypes.Structure):
     _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", DWORD * 3)]
 
 
+class RECT(ctypes.Structure):
+    _fields_ = [("left", LONG), ("top", LONG),
+                ("right", LONG), ("bottom", LONG)]
+
+
 def _keyboard_input(vk: int = 0, scan: int = 0, flags: int = 0) -> INPUT:
     item = INPUT()
     item.type = 1  # INPUT_KEYBOARD
@@ -563,6 +619,499 @@ def _keyboard_input(vk: int = 0, scan: int = 0, flags: int = 0) -> INPUT:
     item.u.ki.time = 0
     item.u.ki.dwExtraInfo = 0
     return item
+
+
+# --------------------------------------------------------------------------
+# Reading the screen cheaply: the UI model, its text form, tile hashes
+# --------------------------------------------------------------------------
+# A screenshot costs an AI assistant thousands of tokens; most of the time
+# it only needs "there is a Yes button, here".  So backends hand us a raw
+# accessibility tree and everything platform-independent happens here, in
+# one place, where it can be tested without a desktop:
+#
+#   raw (from a backend)     {"source": "uia"|"win32"|"atspi"|"window-list"
+#                             |"fake", "note": str|None, "capped": bool,
+#                             "windows": [{"title", "app", "rect": [x,y,w,h],
+#                                          "active": bool, "elements": [...]}]}
+#   raw element              {"role", "name", "rect", "enabled", "password",
+#                             "value"|None, "text"|None, "state"|None}
+#                            ("text" is long readable content -- a document,
+#                            a terminal -- kept for /text and /wait, never
+#                            put in a /ui answer, where it would defeat the
+#                            whole point)
+#
+# normalise_ui() is the gate: password values are destroyed there even if a
+# backend carelessly supplied one, invisible and empty things are dropped,
+# ids are assigned, and the snapshot hash is computed.  Nothing downstream
+# ever sees the raw tree, so there is no second place a password could leak
+# from.
+
+# Roles a client can act on.  One small vocabulary across Windows UI
+# Automation, Win32 classes and AT-SPI, so an AI learns it once.
+INTERACTIVE_ROLES = {
+    "button", "edit", "checkbox", "radio", "combobox", "listitem",
+    "menuitem", "tab", "link", "slider", "spinner", "treeitem",
+    "dataitem", "splitbutton", "document", "terminal", "scrollbar",
+}
+# Roles whose content is reading matter for /text.
+READABLE_ROLES = {"text", "document", "edit", "terminal", "statusbar",
+                  "tooltip", "heading"}
+
+_ROLE_ALIASES = {
+    # Windows UI Automation ControlType names, already stripped of the
+    # "ControlType." prefix and lowercased without spaces
+    "radiobutton": "radio", "tabitem": "tab", "hyperlink": "link",
+    "tree": "tree", "datagrid": "table", "dataitem": "dataitem",
+    "headeritem": "header", "titlebar": "titlebar", "thumb": "thumb",
+    "custom": "custom", "semanticzoom": "custom", "appbar": "toolbar",
+    "calendar": "calendar", "progressbar": "progressbar",
+    "statusbar": "statusbar", "scrollbar": "scrollbar",
+    "menubar": "menu", "splitbutton": "splitbutton",
+    # AT-SPI role names
+    "pushbutton": "button", "togglebutton": "button", "checkbox": "checkbox",
+    "entry": "edit", "passwordtext": "edit", "label": "text",
+    "heading": "heading", "paragraph": "text", "section": "group",
+    "documenttext": "document", "documentweb": "document",
+    "documentframe": "document", "documentemail": "document",
+    "documentpresentation": "document", "documentspreadsheet": "document",
+    "pagetab": "tab", "pagetablist": "tablist", "listitem": "listitem",
+    "menuitem": "menuitem", "checkmenuitem": "menuitem",
+    "radiomenuitem": "menuitem", "spinbutton": "spinner",
+    "tablecell": "dataitem", "columnheader": "header",
+    "rowheader": "header", "treetable": "tree", "frame": "window",
+    "dialog": "window", "alert": "window", "panel": "pane",
+    "filler": "pane", "scrollpane": "pane", "viewport": "pane",
+    "image": "image", "icon": "image", "static": "text",
+    "infobar": "statusbar",
+    "terminal": "terminal", "combobox": "combobox", "textbox": "edit",
+    "searchbox": "edit", "password": "edit",
+}
+
+
+def normalise_role(role: object) -> str:
+    name = re.sub(r"[^a-z0-9]", "", str(role or "").lower()
+                  .removeprefix("controltype.").removeprefix("controltype"))
+    if not name:
+        return "custom"
+    return _ROLE_ALIASES.get(name, name)[:24]
+
+
+def _one_line(value: object) -> str:
+    """Anything a program called a name, as one printable line."""
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def _rect(value: object) -> list[int] | None:
+    """[x, y, w, h] of ints with a real size, or None.
+
+    UI Automation happily reports empty, infinite and offscreen-sentinel
+    rectangles (-32000 and friends); those elements are not on the screen
+    and an AI must never be told to click one.
+    """
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    try:
+        x, y, w, h = (round(float(part)) for part in value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if w <= 0 or h <= 0 or w > 100_000 or h > 100_000:
+        return None
+    if abs(x) > 100_000 or abs(y) > 100_000:
+        return None
+    return [x, y, w, h]
+
+
+def normalise_ui(raw: dict, scope: str, interactive_only: bool = False) -> dict:
+    """A backend's raw tree -> a snapshot: filtered, id'd, hashed, safe.
+
+    Dropped: anything without a real rectangle (invisible, offscreen,
+    zero-size), and anything with nothing to say -- no name, no value, no
+    text -- unless it is interactive, because an unnamed icon button is
+    still a button an AI may need to click by id, while an unnamed pane is
+    pure token waste.  Window elements themselves are the w-lines, not
+    elements.  Password fields keep their name and place (an AI may need
+    to click one so the *owner* can type) and lose everything else.
+    """
+    windows = []
+    counter = 0
+    for raw_window in raw.get("windows") or []:
+        if not isinstance(raw_window, dict):
+            continue
+        rect = _rect(raw_window.get("rect"))
+        title = _one_line(raw_window.get("title"))
+        if rect is None and not title:
+            continue
+        window = {
+            "id": f"w{len(windows) + 1}",
+            "title": _clip(title, 120),
+            "app": _clip(_one_line(raw_window.get("app")).lower(), 40),
+            "rect": rect or [0, 0, 0, 0],
+            "active": bool(raw_window.get("active")),
+            "elements": [],
+        }
+        for raw_element in raw_window.get("elements") or []:
+            if not isinstance(raw_element, dict):
+                continue
+            role = normalise_role(raw_element.get("role"))
+            if role == "window":
+                continue
+            element_rect = _rect(raw_element.get("rect"))
+            if element_rect is None:
+                continue
+            password = bool(raw_element.get("password"))
+            name = _one_line(raw_element.get("name"))
+            # The one gate.  A backend should never even read a password
+            # field, but "should" is not a security property: whatever
+            # arrived here is destroyed, before hashing, storing, logging
+            # or answering.
+            value = None if password else _one_line(raw_element.get("value")) or None
+            text = None
+            if not password and isinstance(raw_element.get("text"), str):
+                text = raw_element["text"].strip()[:20_000] or None
+            if interactive_only and role not in INTERACTIVE_ROLES:
+                continue
+            if not name and not value and not text \
+                    and role not in INTERACTIVE_ROLES:
+                continue
+            counter += 1
+            element = {
+                "id": f"e{counter}",
+                "role": role,
+                "name": _clip(name, 200),
+                "rect": element_rect,
+                "center": [element_rect[0] + element_rect[2] // 2,
+                           element_rect[1] + element_rect[3] // 2],
+                "enabled": raw_element.get("enabled") is not False,
+                "window": window["id"],
+            }
+            if password:
+                element["password"] = True
+                element["value"] = "[password]"
+            elif value:
+                element["value"] = _clip(value, 500)
+            if text:
+                element["text"] = text
+            state = _one_line(raw_element.get("state")).lower()
+            if state:
+                element["state"] = state[:20]
+            window["elements"].append(element)
+        windows.append(window)
+
+    if scope == "active" and len(windows) > 1:
+        # Backends scope their own work (it is much cheaper); this is the
+        # backstop for one that handed back everything anyway.
+        active = [w for w in windows if w["active"]]
+        windows = active[:1] or windows[:1]
+        windows[0]["id"] = "w1"
+        for index, element in enumerate(windows[0]["elements"], 1):
+            element["id"] = f"e{index}"
+            element["window"] = "w1"
+
+    snapshot = {
+        "source": str(raw.get("source") or "unknown"),
+        "note": _one_line(raw.get("note")) or None,
+        "capped": bool(raw.get("capped")),
+        "scope": scope,
+        "windows": windows,
+        "count": sum(len(w["elements"]) for w in windows),
+        "taken_at": time.time(),
+    }
+    # The hash covers the whole filtered snapshot, before any display
+    # truncation, so "unchanged" is not a lie about the part that was cut
+    # off.  Long document text is included (a changed document IS a
+    # change) but only ever as a hash.  12 hex characters is plenty to
+    # tell two consecutive screens apart, and cheap to send back.
+    canonical = json.dumps(
+        {"scope": scope, "interactive": interactive_only,
+         "windows": [{k: w[k] for k in ("title", "app", "rect", "active")}
+                     | {"elements": [
+                         {k: e[k] for k in e if k not in ("id", "window", "center")}
+                         for e in w["elements"]]}
+                     for w in windows]},
+        ensure_ascii=False, sort_keys=True)
+    snapshot["hash"] = hashlib.sha256(canonical.encode()).hexdigest()[:12]
+    return snapshot
+
+
+def _quoted(text: str, limit: int) -> str:
+    return '"' + _clip(text, limit).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _rect_text(rect: list[int]) -> str:
+    return "[" + ",".join(str(part) for part in rect) + "]"
+
+
+def ui_text(snapshot: dict, max_elements: int = UI_DEFAULT_MAX) -> str:
+    """The token-cheap form: one line per window, one per element.
+
+        # ui 9f2c41ab07d3 14 elements source=uia
+        w1 "report.txt - Editor" app=code [120,90,560,420] active
+          e1 text "You have unsaved changes." @400,170 [160,150,480,40]
+          e2 button "Yes" @300,450 [240,430,120,40]
+
+    ``@x,y`` is the click centre, so nothing has to be computed by the
+    reader.  Names and values are clipped for display only; the hash and
+    the stored snapshot keep the fuller form.
+    """
+    lines = [f"# ui {snapshot['hash']} {snapshot['count']} elements "
+             f"source={snapshot['source']}"]
+    if snapshot.get("note"):
+        lines.append(f"# note: {snapshot['note']}")
+    shown = 0
+    for window in snapshot["windows"]:
+        line = (f"{window['id']} {_quoted(window['title'], 120)}"
+                + (f" app={window['app']}" if window["app"] else "")
+                + f" {_rect_text(window['rect'])}"
+                + (" active" if window["active"] else ""))
+        lines.append(line)
+        for element in window["elements"]:
+            if shown >= max_elements:
+                break
+            shown += 1
+            line = (f"  {element['id']} {element['role']} "
+                    f"{_quoted(element['name'], UI_NAME_CHARS)} "
+                    f"@{element['center'][0]},{element['center'][1]} "
+                    f"{_rect_text(element['rect'])}")
+            if element.get("state"):
+                line += f" {element['state']}"
+            if not element["enabled"]:
+                line += " disabled"
+            if element.get("value"):
+                line += f" value={_quoted(element['value'], UI_VALUE_CHARS)}"
+            lines.append(line)
+    if snapshot["count"] > shown:
+        lines.append(f"# truncated: showing {shown} of {snapshot['count']} "
+                     "elements (raise max, or interactive=1)")
+    if snapshot.get("capped"):
+        lines.append("# note: the accessibility tree was larger than the "
+                     "collection limit, so some elements were not gathered")
+    if not snapshot["windows"]:
+        lines.append("# no window found")
+    return "\n".join(lines) + "\n"
+
+
+def ui_json(snapshot: dict, max_elements: int = UI_DEFAULT_MAX) -> dict:
+    """The same snapshot as JSON.  Long document text stays out, as in text."""
+    shown = 0
+    windows = []
+    for window in snapshot["windows"]:
+        elements = []
+        for element in window["elements"]:
+            if shown >= max_elements:
+                break
+            shown += 1
+            elements.append({k: v for k, v in element.items()
+                             if k not in ("text", "window")})
+        windows.append({"id": window["id"], "title": window["title"],
+                        "app": window["app"], "rect": window["rect"],
+                        "active": window["active"], "elements": elements})
+    payload = {"hash": snapshot["hash"], "source": snapshot["source"],
+               "scope": snapshot["scope"], "count": snapshot["count"],
+               "windows": windows}
+    if snapshot["count"] > shown:
+        payload["truncated"] = True
+        payload["shown"] = shown
+    if snapshot.get("capped"):
+        payload["capped"] = True
+    if snapshot.get("note"):
+        payload["note"] = snapshot["note"]
+    return payload
+
+
+def element_small(element: dict) -> dict:
+    """An element in the few fields a click/wait answer needs."""
+    small = {"id": element["id"], "role": element["role"],
+             "name": _clip(element["name"], UI_NAME_CHARS),
+             "center": element["center"]}
+    if not element["enabled"]:
+        small["enabled"] = False
+    return small
+
+
+def find_elements(snapshot: dict, name: str, role: str | None = None,
+                  exact: bool = False) -> list[dict]:
+    """Elements called *name*: exact (case-insensitive) first, then partial.
+
+    Exact-first matters: a dialog with "Save" and "Save as…" must not make
+    "Save" ambiguous.  Partial matching is only a fallback, and several
+    partial matches are still reported as several, never silently picked.
+    """
+    wanted = _one_line(name).casefold()
+    role = normalise_role(role) if role else None
+    pool = [element for window in snapshot["windows"]
+            for element in window["elements"]
+            if role is None or element["role"] == role]
+    exact_matches = [e for e in pool if e["name"].casefold() == wanted]
+    if exact_matches or exact:
+        return exact_matches
+    return [e for e in pool if wanted and wanted in e["name"].casefold()]
+
+
+def ui_searchable(snapshot: dict):
+    """(window, element|None, haystack) for /wait text.  No passwords exist
+    in a snapshot, so none can be searched for, either."""
+    for window in snapshot["windows"]:
+        yield window, None, f"{window['title']} {window['app']}"
+        for element in window["elements"]:
+            yield window, element, " ".join(
+                part for part in (element["name"], element.get("value"),
+                                  element.get("text")) if part)
+
+
+def ui_plain_text(snapshot: dict, max_chars: int) -> str:
+    """What there is to read, as plain text.  Not OCR: only what the
+    accessibility tree really gives, which is exactly why it is cheap and
+    exact where it works, and empty where it does not."""
+    blocks = []
+    for window in snapshot["windows"]:
+        lines = [f"# {window['title'] or '(untitled)'}"
+                 + (f" ({window['app']})" if window["app"] else "")]
+        seen = []
+        controls = []
+        for element in window["elements"]:
+            if element.get("password"):
+                continue        # not even a redacted line: nothing to read
+            if element["role"] in ("button", "link", "tab", "menuitem",
+                                   "checkbox", "radio"):
+                if element["name"]:
+                    controls.append(_clip(element["name"], 40))
+                continue
+            if element["role"] not in READABLE_ROLES and not element.get("text"):
+                continue
+            content = element.get("text") or element.get("value") or ""
+            if element["role"] in ("text", "heading", "statusbar", "tooltip"):
+                content = content or element["name"]
+            elif content and element["name"] and element["name"] not in content:
+                content = f"{element['name']}: {content}"
+            elif not content:
+                continue
+            content = content.strip()
+            # Accessibility trees love repeating themselves (a label and
+            # its parent, a document and its first paragraph).
+            if content and content not in seen:
+                seen.append(content)
+                lines.append(content)
+        if controls:
+            lines.append("controls: " + " | ".join(dict.fromkeys(controls)))
+        if len(lines) == 1:
+            lines.append("(no readable text in the accessibility tree)")
+        blocks.append("\n".join(lines))
+    text = "\n\n".join(blocks) or "(no window found)"
+    if len(text) > max_chars:
+        marker = "\n… [truncated]"
+        text = text[:max(0, max_chars - len(marker))].rstrip() + marker
+    return text + "\n"
+
+
+def ui_is_rich(snapshot: dict) -> bool:
+    """Is this tree enough to act on, or is it a canvas wearing a window?
+
+    A game, a video, a canvas editor or a custom-drawn program typically
+    exposes a window and a pane or two and nothing named.  A real dialog
+    exposes named controls or readable text.  Deliberately a low bar: a
+    small "Yes / No" box must count as rich, because sending an AI to a
+    screenshot for two buttons is the waste this endpoint exists to stop.
+    """
+    elements = [e for w in snapshot["windows"] for e in w["elements"]]
+    named = [e for e in elements if e["name"] or e.get("text")]
+    interactive = [e for e in named if e["role"] in INTERACTIVE_ROLES]
+    readable = sum(len(e.get("text") or "") for e in elements)
+    return (len(named) >= 4 or len(interactive) >= 2 or readable >= 200
+            or (len(interactive) >= 1 and len(named) >= 2))
+
+
+# -- screen change detection: tile hashes, never stored pixels -------------
+# The agent remembers hashes of a 16x9 grid, not the frame.  That is enough
+# to answer "nothing changed" in a few bytes and to point a region
+# screenshot at the part that did, and it means no picture of the owner's
+# screen is kept in memory between calls, let alone on disk.
+
+
+def _tile_bounds(length: int, parts: int) -> list[tuple[int, int]]:
+    return [(length * i // parts, length * (i + 1) // parts)
+            for i in range(parts)]
+
+
+def tile_hashes(width: int, height: int, bgra: bytes,
+                cols: int = SCREEN_TILE_COLS,
+                rows: int = SCREEN_TILE_ROWS) -> list[bytes]:
+    """One short hash per tile, row by row.  Exact pixels: a blinking caret
+    or a clock's seconds hand is a change, and the answer says how small
+    it was instead of pretending to know what matters."""
+    tiles = []
+    for y0, y1 in _tile_bounds(height, rows):
+        for x0, x1 in _tile_bounds(width, cols):
+            digest = hashlib.blake2b(digest_size=8)
+            for y in range(y0, y1):
+                start = (y * width + x0) * 4
+                digest.update(bgra[start:start + (x1 - x0) * 4])
+            tiles.append(digest.digest())
+    return tiles
+
+
+def merge_tiles(changed: set[tuple[int, int]], cols: int, rows: int):
+    """Changed (col, row) tiles -> a few (c0, r0, c1, r1) rectangles.
+
+    Horizontal runs first, then runs of the same span on neighbouring rows
+    join up -- so one dialog appearing is one region, not thirty tiles.
+    """
+    runs = []                       # (row, c0, c1)
+    for row in range(rows):
+        row_cols = sorted(c for c, r in changed if r == row)
+        for col in row_cols:
+            if runs and runs[-1][0] == row and runs[-1][2] == col:
+                runs[-1] = (row, runs[-1][1], col + 1)
+            else:
+                runs.append((row, col, col + 1))
+    rectangles = []                 # [c0, r0, c1, r1]
+    for row, c0, c1 in runs:
+        for rectangle in rectangles:
+            if rectangle[0] == c0 and rectangle[2] == c1 \
+                    and rectangle[3] == row:
+                rectangle[3] = row + 1
+                break
+        else:
+            rectangles.append([c0, row, c1, row + 1])
+    return rectangles
+
+
+def compare_tiles(old: dict, new: dict) -> dict:
+    """Two baselines -> the /screen/changes answer (without the baseline)."""
+    if (old["width"], old["height"], old["x"], old["y"]) != \
+            (new["width"], new["height"], new["x"], new["y"]):
+        return {"changed": True, "percent": 100.0,
+                "regions": [[new["x"], new["y"], new["width"], new["height"]]],
+                "bounds": [new["x"], new["y"], new["width"], new["height"]],
+                "note": "the screen size or position changed"}
+    cols, rows = new["cols"], new["rows"]
+    changed = {(index % cols, index // cols)
+               for index, (before, after) in enumerate(
+                   zip(old["tiles"], new["tiles"])) if before != after}
+    if not changed:
+        return {"changed": False}
+    xs, ys = _tile_bounds(new["width"], cols), _tile_bounds(new["height"], rows)
+    area = sum((xs[c][1] - xs[c][0]) * (ys[r][1] - ys[r][0])
+               for c, r in changed)
+    regions = []
+    for c0, r0, c1, r1 in merge_tiles(changed, cols, rows):
+        regions.append([new["x"] + xs[c0][0], new["y"] + ys[r0][0],
+                        xs[c1 - 1][1] - xs[c0][0], ys[r1 - 1][1] - ys[r0][0]])
+    bounds = [min(r[0] for r in regions), min(r[1] for r in regions), 0, 0]
+    bounds[2] = max(r[0] + r[2] for r in regions) - bounds[0]
+    bounds[3] = max(r[1] + r[3] for r in regions) - bounds[1]
+    regions.sort(key=lambda r: -r[2] * r[3])
+    answer = {"changed": True,
+              "percent": round(100.0 * area / (new["width"] * new["height"]), 1),
+              "regions": regions[:SCREEN_MAX_REGIONS], "bounds": bounds}
+    if len(regions) > SCREEN_MAX_REGIONS:
+        answer["regions_total"] = len(regions)
+    return answer
 
 
 # --------------------------------------------------------------------------
@@ -592,6 +1141,11 @@ class Backend:
     session_type = "unknown"
     input_available = True
     limitations: list[str] = []
+    # False where a plain screenshot is a tool's own PNG and getting pixels
+    # means decoding it in pure Python (Linux): the HTTP layer then keeps
+    # the fast passthrough and hashes the tiles in the background instead
+    # of making the owner wait for bookkeeping.
+    cheap_pixels = True
 
     def capabilities(self) -> list[str]:
         return ["screenshot", "mouse", "keyboard", "open"]
@@ -601,6 +1155,24 @@ class Backend:
         x, y, width, height, bgra = self.screenshot_bgra()
         image_w, image_h, png = screenshot_png(width, height, bgra, max_width)
         return (x, y, width, height, image_w, image_h, png)
+
+    def capture_pixels(self):
+        """(x, y, width, height, bgra) -- for regions, previews, tile hashes."""
+        return self.screenshot_bgra()
+
+    # -- accessibility -----------------------------------------------------
+    def ui_available(self) -> bool:
+        return False
+
+    def ui_tree(self, scope: str = "active", limit: int = 600) -> dict:
+        """The raw tree normalise_ui() expects, or an honest 501.
+
+        ``limit`` bounds how much a backend gathers, not how much is
+        answered: filtering drops a lot, so it is several times the
+        client's ``max`` and capped at UI_COLLECT_MAX.
+        """
+        raise ApiError(501, "this backend cannot read accessibility "
+                            "elements; use /screenshot")
 
 
 class FakeBackend(Backend):
@@ -618,6 +1190,15 @@ class FakeBackend(Backend):
 
     def __init__(self):
         self.actions: list[tuple] = []
+        # Tests and demos steer the fake screen through these three, and
+        # nothing else: frame 0 is the original picture, 1 paints a box in
+        # the lower right (so /screen/changes has something real to find),
+        # 2 paints a second one top left.  ui_mode "canvas" is a window
+        # with no elements worth the name, which is what /observe must
+        # recognise.  fake_ui, when set, is returned as the raw tree.
+        self.frame = 0
+        self.ui_mode = "normal"
+        self.fake_ui: dict | None = None
 
     def screen_geometry(self):
         return (0, 0, self.WIDTH, self.HEIGHT)
@@ -637,8 +1218,78 @@ class FakeBackend(Backend):
         fill(120, 90, 680, 510, (245, 245, 245, 255))
         fill(120, 90, 680, 130, (180, 120, 30, 255))
         fill(0, h - 40, w, h, (30, 26, 20, 255))
+        if self.frame >= 1:
+            fill(600, 440, 760, 540, (40, 40, 220, 255))   # a dialog, lower right
+        if self.frame >= 2:
+            fill(20, 50, 140, 120, (40, 200, 40, 255))     # and one top left
         self.actions.append(("screenshot",))
         return (0, 0, w, h, bytes(buf))
+
+    def ui_available(self) -> bool:
+        return True
+
+    def ui_tree(self, scope: str = "active", limit: int = 600) -> dict:
+        """A fixed, recognisable tree: a dialog in front, a browser behind.
+
+        It is built to exercise the protocol, not to look pretty: a Yes
+        button in *both* windows (so scope=all is genuinely ambiguous), a
+        password field whose raw value must never survive normalise_ui(),
+        a disabled button, an unnamed pane and an offscreen button that
+        must be dropped, Bengali text, and a document with real content.
+        """
+        self.actions.append(("ui", scope))
+        if self.fake_ui is not None:
+            return json.loads(json.dumps(self.fake_ui))   # a copy, every time
+        if self.ui_mode == "canvas":
+            return {"source": "fake", "windows": [{
+                "title": "Fake canvas game", "app": "fake-game",
+                "rect": [0, 0, 800, 600], "active": True,
+                "elements": [{"role": "pane", "name": "",
+                              "rect": [0, 0, 800, 600]}]}]}
+        editor = {
+            "title": "report.txt - Fake Editor", "app": "fake-editor",
+            "rect": [120, 90, 560, 420], "active": True,
+            "elements": [
+                {"role": "text", "name": "You have unsaved changes. "
+                 "Save them before closing?", "rect": [160, 150, 480, 40]},
+                {"role": "text", "name": "আপনার কাজ এখনো সেভ হয়নি",
+                 "rect": [160, 196, 480, 24]},
+                {"role": "document", "name": "report.txt",
+                 "rect": [160, 230, 480, 90],
+                 "text": "Monthly report\nSales were good.\n"
+                         "Nothing here is a real file."},
+                {"role": "edit", "name": "File name",
+                 "rect": [240, 335, 300, 32], "value": "report.txt"},
+                # The raw value is a trap for our own code, on purpose.
+                {"role": "edit", "name": "Password", "password": True,
+                 "rect": [240, 375, 300, 32],
+                 "value": "fake-secret-that-must-never-appear"},
+                {"role": "checkbox", "name": "Remember this choice",
+                 "rect": [160, 415, 220, 24], "state": "checked"},
+                {"role": "pane", "name": "", "rect": [120, 90, 560, 420]},
+                {"role": "button", "name": "Hidden", "rect": [-32000, -32000, 0, 0]},
+                {"role": "button", "name": "Yes", "rect": [240, 450, 120, 40]},
+                {"role": "button", "name": "No", "rect": [380, 450, 120, 40]},
+                {"role": "button", "name": "Cancel", "rect": [520, 450, 120, 40]},
+                {"role": "button", "name": "Delete", "enabled": False,
+                 "rect": [160, 450, 60, 40]},
+            ],
+        }
+        browser = {
+            "title": "Techseba - Fake Browser", "app": "fake-browser",
+            "rect": [40, 40, 500, 350], "active": False,
+            "elements": [
+                {"role": "edit", "name": "Address", "rect": [80, 80, 400, 32],
+                 "value": "https://example.invalid/"},
+                {"role": "link", "name": "Documentation",
+                 "rect": [80, 140, 160, 24]},
+                {"role": "text", "name": "Welcome to the fake page.",
+                 "rect": [80, 180, 400, 24]},
+                {"role": "button", "name": "Yes", "rect": [80, 320, 100, 36]},
+            ],
+        }
+        return {"source": "fake",
+                "windows": [editor] if scope == "active" else [editor, browser]}
 
     def mouse_move(self, x, y):
         self.actions.append(("move", x, y))
@@ -698,6 +1349,12 @@ class WindowsBackend(Backend):
             raise RuntimeError("the Windows backend needs Windows")
         self.user32 = ctypes.windll.user32
         self.gdi32 = ctypes.windll.gdi32
+        self.kernel32 = ctypes.windll.kernel32
+        try:
+            self.dwmapi = ctypes.windll.dwmapi   # for cloaked UWP windows
+        except (OSError, AttributeError):
+            self.dwmapi = None
+        self._process_names: dict[int, str] = {}
         self._declare_signatures()
         self._become_dpi_aware()
 
@@ -745,6 +1402,47 @@ class WindowsBackend(Backend):
         gdi32.DeleteObject.restype = i
         gdi32.DeleteDC.argtypes = [v]
         gdi32.DeleteDC.restype = i
+
+        # Window reading (UI Automation's foreground handle, and the
+        # Win32 fallback when UI Automation is unavailable).
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = v
+        user32.EnumWindows.argtypes = [v, v]
+        user32.EnumWindows.restype = i
+        user32.EnumChildWindows.argtypes = [v, v, v]
+        user32.EnumChildWindows.restype = i
+        user32.IsWindowVisible.argtypes = [v]
+        user32.IsWindowVisible.restype = i
+        user32.IsWindowEnabled.argtypes = [v]
+        user32.IsWindowEnabled.restype = i
+        user32.GetWindowTextLengthW.argtypes = [v]
+        user32.GetWindowTextLengthW.restype = i
+        user32.GetWindowTextW.argtypes = [v, ctypes.c_wchar_p, i]
+        user32.GetWindowTextW.restype = i
+        user32.GetClassNameW.argtypes = [v, ctypes.c_wchar_p, i]
+        user32.GetClassNameW.restype = i
+        user32.GetWindowRect.argtypes = [v, ctypes.POINTER(RECT)]
+        user32.GetWindowRect.restype = i
+        user32.GetWindowLongW.argtypes = [v, i]
+        user32.GetWindowLongW.restype = LONG
+        user32.GetWindowThreadProcessId.argtypes = [v, ctypes.POINTER(DWORD)]
+        user32.GetWindowThreadProcessId.restype = DWORD
+        # WM_GETTEXT with a timeout, so one hung program cannot hang us.
+        user32.SendMessageTimeoutW.argtypes = [
+            v, u, ULONG_PTR, v, u, u, ctypes.POINTER(ULONG_PTR)]
+        user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+
+        kernel32 = self.kernel32
+        kernel32.OpenProcess.argtypes = [DWORD, i, DWORD]
+        kernel32.OpenProcess.restype = v
+        kernel32.CloseHandle.argtypes = [v]
+        kernel32.CloseHandle.restype = i
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            v, DWORD, ctypes.c_wchar_p, ctypes.POINTER(DWORD)]
+        kernel32.QueryFullProcessImageNameW.restype = i
+        if self.dwmapi is not None:
+            self.dwmapi.DwmGetWindowAttribute.argtypes = [v, DWORD, v, DWORD]
+            self.dwmapi.DwmGetWindowAttribute.restype = LONG
 
     def _become_dpi_aware(self):
         """Ask for real pixels, so screenshot and click coordinates agree.
@@ -931,6 +1629,455 @@ class WindowsBackend(Backend):
         inputs += [self._vk_events(m, False) for m in reversed(modifier_vks)]
         self._send(inputs)
 
+    # -- accessibility: UI Automation, then plain Win32 --------------------
+    # UI Automation is part of Windows, and so is PowerShell 5.1 with the
+    # .NET UIAutomationClient assembly -- so this needs no package, no pip
+    # install and no compiled helper, which is the only reason it can be in
+    # this project at all.  The script below is fed to powershell.exe on
+    # stdin (``-Command -``): no temporary .ps1 for the execution policy to
+    # argue about, no -EncodedCommand (which is exactly what malware looks
+    # like, and antivirus is right to dislike it), and nothing in argv.
+    # The three values prepended to it are an enum and two integers this
+    # code validated, never client text.
+    #
+    # Honest limits, said in the answer where they bite rather than hidden:
+    #   * Starting PowerShell and loading UI Automation takes a few hundred
+    #     milliseconds, so a /ui call is cheap in tokens, not in time.
+    #     /wait polling is bounded by that, whatever "poll" says.
+    #   * Chrome, Edge and Electron programs build their accessibility
+    #     tree lazily and sometimes only partly; a page can expose its
+    #     toolbar and little of its content.  /observe noticing a thin tree
+    #     and asking for a screenshot is the answer, not a workaround
+    #     that pretends otherwise.
+    #   * The lock screen, the UAC desktop and elevated windows are as
+    #     unreadable here as they are unclickable (UIPI), by design.
+    #   * One unresponsive program can make UI Automation slow; the call
+    #     times out and the Win32 fallback answers instead, saying so.
+    UIA_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+$script:Walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$script:Processes = @{}
+$script:Visited = 0
+$script:Collected = 0
+$script:Capped = $false
+$script:VisitedMax = [Math]::Max(2000, $Limit * 8)
+
+function Get-Rect($Element) {
+    try { $r = $Element.Current.BoundingRectangle } catch { return $null }
+    if ($r.IsEmpty) { return $null }
+    foreach ($part in @($r.X, $r.Y, $r.Width, $r.Height)) {
+        if ([double]::IsNaN($part) -or [double]::IsInfinity($part)) { return $null }
+    }
+    if ($r.Width -le 0 -or $r.Height -le 0) { return $null }
+    # The leading comma stops PowerShell unrolling the array on the way out.
+    return ,@([int][Math]::Round($r.X), [int][Math]::Round($r.Y),
+              [int][Math]::Round($r.Width), [int][Math]::Round($r.Height))
+}
+
+function Get-AppName($ProcessId) {
+    if (-not $ProcessId) { return '' }
+    if ($script:Processes.ContainsKey($ProcessId)) {
+        return $script:Processes[$ProcessId]
+    }
+    $name = ''
+    try {
+        $name = [string](Get-Process -Id $ProcessId -ErrorAction Stop).ProcessName
+    } catch { }
+    $script:Processes[$ProcessId] = $name
+    return $name
+}
+
+function Get-Pattern($Element, $Pattern) {
+    $found = $null
+    try {
+        if ($Element.TryGetCurrentPattern($Pattern, [ref]$found)) { return $found }
+    } catch { }
+    return $null
+}
+
+function Convert-Element($Element) {
+    try { $c = $Element.Current } catch { return $null }
+    $rect = Get-Rect $Element
+    if ($null -eq $rect) { return $null }
+    $role = 'custom'
+    try { $role = [string]$c.ControlType.ProgrammaticName } catch { }
+    $isPassword = $false
+    try { $isPassword = [bool]$c.IsPassword } catch { }
+    $item = @{ role = $role; name = [string]$c.Name; rect = $rect
+               enabled = [bool]$c.IsEnabled; password = $isPassword }
+    # A password field is not read at all -- not its value, not its text.
+    # The Python side destroys one anyway if it ever arrives, but the
+    # value should not even cross this process boundary.
+    if (-not $isPassword) {
+        if ($role -in @('ControlType.Edit', 'ControlType.ComboBox',
+                        'ControlType.Spinner')) {
+            $pattern = Get-Pattern $Element ([System.Windows.Automation.ValuePattern]::Pattern)
+            if ($null -ne $pattern) {
+                try {
+                    $value = [string]$pattern.Current.Value
+                    if ($value) { $item['value'] = $value }
+                } catch { }
+            }
+        }
+        if ($role -in @('ControlType.Document', 'ControlType.Edit')) {
+            $pattern = Get-Pattern $Element ([System.Windows.Automation.TextPattern]::Pattern)
+            if ($null -ne $pattern) {
+                try {
+                    $text = [string]$pattern.DocumentRange.GetText(8000)
+                    if ($text) { $item['text'] = $text }
+                } catch { }
+            }
+        }
+    }
+    $toggle = Get-Pattern $Element ([System.Windows.Automation.TogglePattern]::Pattern)
+    if ($null -ne $toggle) {
+        try {
+            $state = $toggle.Current.ToggleState
+            if ($state -eq [System.Windows.Automation.ToggleState]::On) {
+                $item['state'] = 'checked'
+            } elseif ($state -eq [System.Windows.Automation.ToggleState]::Off) {
+                $item['state'] = 'unchecked'
+            } else {
+                $item['state'] = 'mixed'
+            }
+        } catch { }
+    } elseif ($role -in @('ControlType.ListItem', 'ControlType.TabItem',
+                          'ControlType.RadioButton', 'ControlType.TreeItem',
+                          'ControlType.DataItem')) {
+        $selected = Get-Pattern $Element ([System.Windows.Automation.SelectionItemPattern]::Pattern)
+        if ($null -ne $selected) {
+            try {
+                if ($selected.Current.IsSelected) { $item['state'] = 'selected' }
+            } catch { }
+        }
+    }
+    return $item
+}
+
+function Add-Children($Element, $Depth, $List) {
+    if ($Depth -gt 20) { return }
+    $child = $null
+    try { $child = $script:Walker.GetFirstChild($Element) } catch { return }
+    while ($null -ne $child) {
+        $script:Visited++
+        if ($script:Visited -gt $script:VisitedMax -or
+            $script:Collected -ge $Limit) {
+            $script:Capped = $true
+            return
+        }
+        $offscreen = $false
+        try { $offscreen = [bool]$child.Current.IsOffscreen }
+        catch { $offscreen = $true }
+        if (-not $offscreen) {
+            $item = Convert-Element $child
+            if ($null -ne $item) {
+                [void]$List.Add($item)
+                $script:Collected++
+            }
+            Add-Children $child ($Depth + 1) $List
+        }
+        try { $child = $script:Walker.GetNextSibling($child) }
+        catch { $child = $null }
+    }
+}
+
+$foreground = $null
+if ($ForegroundHwnd -ne 0) {
+    try {
+        $foreground = [System.Windows.Automation.AutomationElement]::FromHandle(
+            [IntPtr][int64]$ForegroundHwnd)
+    } catch { }
+}
+$targets = New-Object System.Collections.ArrayList
+if ($Scope -eq 'active' -and $null -ne $foreground) {
+    [void]$targets.Add(@{ Element = $foreground; Active = $true })
+} else {
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $children = $root.FindAll(
+        [System.Windows.Automation.TreeScope]::Children,
+        [System.Windows.Automation.Condition]::TrueCondition)
+    foreach ($child in $children) {
+        try { if ($child.Current.IsOffscreen) { continue } } catch { continue }
+        $isActive = $false
+        try {
+            $handle = ([int64]$child.Current.NativeWindowHandle) -band 4294967295
+            $isActive = ($ForegroundHwnd -ne 0 -and $handle -eq $ForegroundHwnd)
+        } catch { }
+        if ($Scope -eq 'active' -and -not $isActive) { continue }
+        [void]$targets.Add(@{ Element = $child; Active = $isActive })
+    }
+    # The window the owner is looking at first, so truncation cuts the rest.
+    $targets = @($targets | Sort-Object { -not $_.Active })
+}
+if (@($targets).Count -gt 25) {
+    $script:Capped = $true
+    $targets = @($targets)[0..24]
+}
+
+$windows = New-Object System.Collections.ArrayList
+foreach ($target in @($targets)) {
+    $element = $target.Element
+    try { $c = $element.Current } catch { continue }
+    $rect = Get-Rect $element
+    if ($null -eq $rect) { continue }
+    $elements = New-Object System.Collections.ArrayList
+    Add-Children $element 0 $elements
+    [void]$windows.Add(@{ title = [string]$c.Name
+                          app = (Get-AppName $c.ProcessId)
+                          rect = $rect; active = [bool]$target.Active
+                          elements = $elements })
+}
+$json = @{ source = 'uia'; capped = [bool]$script:Capped
+           windows = $windows } | ConvertTo-Json -Depth 8 -Compress
+# Written as UTF-8 bytes by hand: redirected PowerShell output otherwise
+# goes through the console's legacy code page, and a Bengali window title
+# would arrive as question marks.
+$bytes = [System.Text.Encoding]::UTF8.GetBytes([string]$json)
+$stdout = [Console]::OpenStandardOutput()
+$stdout.Write($bytes, 0, $bytes.Length)
+$stdout.Flush()
+"""
+
+    CHROMIUM_APPS = {"chrome", "msedge", "brave", "opera", "vivaldi", "arc",
+                     "code", "cursor", "slack", "discord", "teams", "notion",
+                     "obsidian", "spotify", "whatsapp", "telegram"}
+
+    def ui_available(self) -> bool:
+        return True        # Win32 alone always answers something real
+
+    def ui_tree(self, scope: str = "active", limit: int = 600) -> dict:
+        try:
+            tree = self._uia_tree(scope, limit)
+            if not tree.get("windows"):
+                raise RuntimeError("UI Automation found no window")
+        except (OSError, RuntimeError, ValueError,
+                subprocess.TimeoutExpired) as error:
+            tree = self._win32_tree(scope, limit)
+            reason = _clip(_one_line(str(error)), 120) or type(error).__name__
+            tree["note"] = (f"UI Automation was unavailable ({reason}); this "
+                            "is Win32 window classes only, so elements inside "
+                            "a browser, Electron or custom-drawn program are "
+                            "not visible here -- use /screenshot for those")
+            return tree
+        if any(str(w.get("app") or "").lower() in self.CHROMIUM_APPS
+               for w in tree["windows"]):
+            tree["note"] = ("a Chromium/Electron window is here: it may "
+                            "expose only part of its page to UI Automation, "
+                            "so use /screenshot if elements look missing")
+        return tree
+
+    def _powershell(self) -> str | None:
+        found = shutil.which("powershell") or shutil.which("powershell.exe")
+        if found:
+            return found
+        system = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        built_in = (system / "System32" / "WindowsPowerShell" / "v1.0"
+                    / "powershell.exe")
+        return str(built_in) if built_in.exists() else None
+
+    def _uia_tree(self, scope: str, limit: int) -> dict:
+        exe = self._powershell()
+        if not exe:
+            raise RuntimeError("powershell.exe was not found")
+        hwnd = int(self.user32.GetForegroundWindow() or 0) & 0xFFFFFFFF
+        # Validated values only: scope is an enum this code checked, the
+        # other two are integers.  No client text is ever interpolated.
+        script = (f"$Scope = '{scope}'\n$Limit = {int(limit)}\n"
+                  f"$ForegroundHwnd = {hwnd}\n" + self.UIA_SCRIPT)
+        result = subprocess.run(
+            [exe, "-NoProfile", "-NonInteractive", "-Command", "-"],
+            # CRLF, not LF: PowerShell reading statements from stdin
+            # silently drops multi-line blocks separated by LF alone.
+            input=script.replace("\n", "\r\n").encode("utf-8"),
+            capture_output=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        output = result.stdout.decode("utf-8", errors="replace").strip()
+        # ConvertTo-Json -Compress is one line; take the last JSON-looking
+        # one in case a profile or a warning said something first.
+        lines = [line for line in output.splitlines()
+                 if line.strip().startswith("{")]
+        if result.returncode != 0 or not lines:
+            detail = _decode_output(result.stderr).strip().splitlines()
+            raise RuntimeError(detail[0][:200] if detail else
+                               f"powershell exited {result.returncode}")
+        tree = json.loads(lines[-1])
+        if not isinstance(tree, dict):
+            raise RuntimeError("UI Automation answered something unexpected")
+        # PowerShell 5.1 JSON has a history of collapsing one-item arrays;
+        # ArrayList should prevent it, and this is the belt to that braces.
+        windows = tree.get("windows") or []
+        tree["windows"] = [windows] if isinstance(windows, dict) else windows
+        for window in tree["windows"]:
+            elements = window.get("elements") or []
+            window["elements"] = ([elements] if isinstance(elements, dict)
+                                  else elements)
+        tree["source"] = "uia"
+        return tree
+
+    # -- the Win32 fallback -------------------------------------------------
+    WIN32_ROLES = {
+        "button": "button", "edit": "edit", "static": "text",
+        "combobox": "combobox", "listbox": "list", "syslistview32": "list",
+        "systreeview32": "tree", "systabcontrol32": "tablist",
+        "msctls_trackbar32": "slider", "msctls_progress32": "progressbar",
+        "msctls_updown32": "spinner", "scrollbar": "scrollbar",
+        "toolbarwindow32": "toolbar", "msctls_statusbar32": "statusbar",
+        "sysheader32": "header", "syslink": "link", "sysdatetimepick32": "edit",
+        "richedit20w": "document", "richedit50w": "document",
+        "richedit20a": "document", "richedit": "document",
+    }
+    GWL_STYLE = -16
+    ES_PASSWORD = 0x0020
+    WM_GETTEXT = 0x000D
+    SMTO_ABORTIFHUNG = 0x0002
+
+    def _win32_rect(self, hwnd) -> list[int] | None:
+        rect = RECT()
+        if not self.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        return [rect.left, rect.top, rect.right - rect.left,
+                rect.bottom - rect.top]
+
+    def _win32_caption(self, hwnd) -> str:
+        length = self.user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return ""
+        buffer = ctypes.create_unicode_buffer(min(length, 2000) + 1)
+        self.user32.GetWindowTextW(hwnd, buffer, len(buffer))
+        return buffer.value
+
+    def _win32_class(self, hwnd) -> str:
+        buffer = ctypes.create_unicode_buffer(256)
+        self.user32.GetClassNameW(hwnd, buffer, len(buffer))
+        return buffer.value
+
+    def _win32_edit_text(self, hwnd) -> str:
+        """An edit control's contents, with a timeout.
+
+        GetWindowText will not give another process's edit text, and a
+        plain SendMessage to a hung program hangs us with it, hence
+        SendMessageTimeout.  Never called for a password field.
+        """
+        buffer = ctypes.create_unicode_buffer(8192)
+        result = ULONG_PTR()
+        answered = self.user32.SendMessageTimeoutW(
+            hwnd, self.WM_GETTEXT, len(buffer),
+            ctypes.cast(buffer, ctypes.c_void_p),
+            self.SMTO_ABORTIFHUNG, 250, ctypes.byref(result))
+        return buffer.value if answered else ""
+
+    def _win32_app(self, hwnd) -> str:
+        pid = DWORD()
+        self.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        if pid.value in self._process_names:
+            return self._process_names[pid.value]
+        name = ""
+        # PROCESS_QUERY_LIMITED_INFORMATION: the least that answers this,
+        # and it works for programs we could never open properly.
+        handle = self.kernel32.OpenProcess(0x1000, 0, pid.value)
+        if handle:
+            try:
+                size = DWORD(1024)
+                buffer = ctypes.create_unicode_buffer(size.value)
+                if self.kernel32.QueryFullProcessImageNameW(
+                        handle, 0, buffer, ctypes.byref(size)):
+                    name = Path(buffer.value).stem.lower()
+            finally:
+                self.kernel32.CloseHandle(handle)
+        self._process_names[pid.value] = name
+        return name
+
+    def _win32_cloaked(self, hwnd) -> bool:
+        """A hidden UWP window that still claims to be visible."""
+        if self.dwmapi is None:
+            return False
+        cloaked = DWORD()
+        # DWMWA_CLOAKED = 14
+        if self.dwmapi.DwmGetWindowAttribute(
+                hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
+            return bool(cloaked.value)
+        return False
+
+    def _win32_element(self, hwnd) -> dict | None:
+        if not self.user32.IsWindowVisible(hwnd):
+            return None
+        rect = self._win32_rect(hwnd)
+        if not rect or rect[2] <= 0 or rect[3] <= 0:
+            return None
+        class_name = self._win32_class(hwnd)
+        role = self.WIN32_ROLES.get(class_name.lower(), "custom")
+        style = int(self.user32.GetWindowLongW(hwnd, self.GWL_STYLE))
+        password = role == "edit" and bool(style & self.ES_PASSWORD)
+        if role == "button":
+            kind = style & 0x000F          # BS_* type, in the low nibble
+            if kind in (2, 3, 5, 6):
+                role = "checkbox"
+            elif kind in (4, 9):
+                role = "radio"
+        element = {"role": role, "name": "", "rect": rect,
+                   "enabled": bool(self.user32.IsWindowEnabled(hwnd)),
+                   "password": password}
+        if password:
+            element["name"] = "Password"
+        elif role in ("edit", "document"):
+            content = self._win32_edit_text(hwnd)
+            if role == "document":
+                element["text"] = content
+            else:
+                element["value"] = content
+        else:
+            element["name"] = self._win32_caption(hwnd)
+        return element
+
+    def _win32_tree(self, scope: str, limit: int) -> dict:
+        callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p,
+                                           ctypes.c_void_p)
+        foreground = self.user32.GetForegroundWindow()
+        handles: list = []
+        if scope == "active":
+            handles = [foreground] if foreground else []
+        else:
+            def collect(hwnd, _unused):
+                if (self.user32.IsWindowVisible(hwnd)
+                        and not self._win32_cloaked(hwnd)
+                        and self._win32_caption(hwnd).strip()):
+                    handles.append(hwnd)
+                return len(handles) < 25
+            self.user32.EnumWindows(callback_type(collect), None)
+            handles.sort(key=lambda hwnd: hwnd != foreground)
+
+        windows, collected, capped = [], 0, False
+        for hwnd in handles:
+            rect = self._win32_rect(hwnd)
+            if not rect:
+                continue
+            elements: list = []
+
+            def collect_child(child, _unused, elements=elements):
+                nonlocal collected, capped
+                if collected >= limit:
+                    capped = True
+                    return False
+                element = self._win32_element(child)
+                if element:
+                    elements.append(element)
+                    collected += 1
+                return True
+
+            self.user32.EnumChildWindows(hwnd, callback_type(collect_child),
+                                         None)
+            windows.append({"title": self._win32_caption(hwnd),
+                            "app": self._win32_app(hwnd), "rect": rect,
+                            "active": hwnd == foreground,
+                            "elements": elements})
+        return {"source": "win32", "capped": capped, "windows": windows}
+
+
     # -- opening things ----------------------------------------------------
     def open_target(self, target):
         """Open a URL, a path, or a plain application name like 'notepad'.
@@ -1051,6 +2198,7 @@ class LinuxBackend(Backend):
         self._runner = runner
         self._popen = popen
         self._screen_size: tuple[int, int] | None = None
+        self._atspi_cache = "unchecked"
         self.limitations: list[str] = []
 
         tools = (self.X11_SCREENSHOT_TOOLS if session_type == "x11"
@@ -1189,6 +2337,266 @@ class LinuxBackend(Backend):
         _, _, bgra = decode_png_bgra(png)
         image_w, image_h, small = screenshot_png(width, height, bgra, max_width)
         return (0, 0, width, height, image_w, image_h, small)
+
+    cheap_pixels = False        # pixels mean decoding a PNG in pure Python
+
+    def capture_pixels(self):
+        png = self._capture_png()
+        width, height, bgra = decode_png_bgra(png)
+        self._screen_size = (width, height)
+        return (0, 0, width, height, bgra)
+
+    # -- accessibility: AT-SPI, then a window list, then honesty ----------
+    # AT-SPI is the Linux accessibility bus, and it is the only way to read
+    # real elements here.  It is used only if the system already has the
+    # Python bindings (Ubuntu: python3-gi and gir1.2-atspi-2.0, which a
+    # desktop install often does) -- still zero dependencies of our own,
+    # and still nothing installed behind the owner's back.  Programs also
+    # have to publish to it: GTK and Qt do, Chrome usually needs
+    # --force-renderer-accessibility, and a canvas never will.
+    #
+    # Without AT-SPI, X11 can still list windows truthfully (wmctrl, or
+    # xdotool), which is worth having -- "the Save dialog is open, there"
+    # -- as long as it is labelled a window list and not dressed up as a
+    # UI tree.  Wayland offers neither, and says so with a 501.
+    def _atspi(self):
+        if self._atspi_cache == "unchecked":
+            self._atspi_cache = None
+            try:
+                import gi                       # the system's, if it has one
+                gi.require_version("Atspi", "2.0")
+                from gi.repository import Atspi
+                self._atspi_cache = Atspi
+            except Exception:
+                pass        # no bindings, no bus, wrong version: all the same
+        return self._atspi_cache
+
+    def ui_available(self) -> bool:
+        if self.session_type == "x11" and (self._which("wmctrl")
+                                           or self.xdotool):
+            return True
+        return self._atspi() is not None
+
+    def ui_tree(self, scope: str = "active", limit: int = 600) -> dict:
+        problem = None
+        atspi = self._atspi()
+        if atspi is not None:
+            try:
+                tree = self._atspi_tree(atspi, scope, limit)
+                if tree["windows"]:
+                    return tree
+                problem = "AT-SPI answered, but no program is publishing a window"
+            except Exception as error:      # GLib errors included
+                problem = f"AT-SPI failed ({type(error).__name__})"
+        if self.session_type == "x11":
+            tree = self._window_list_tree(scope)
+            tree["note"] = (
+                (problem + "; " if problem else "")
+                + "window list only -- no elements inside a window. For "
+                  "real elements install python3-gi and gir1.2-atspi-2.0 "
+                  "and turn on accessibility; until then use /screenshot "
+                  "for what is inside a window")
+            return tree
+        raise ApiError(
+            501, "elements cannot be read in this Wayland session: "
+            + (problem or "AT-SPI bindings are not installed "
+                          "(python3-gi, gir1.2-atspi-2.0)")
+            + ", and Wayland gives no window list either. "
+              "Use /screenshot, or log in with 'Ubuntu on Xorg'.")
+
+    def _atspi_tree(self, Atspi, scope: str, limit: int) -> dict:
+        state, screen = Atspi.StateType, Atspi.CoordType.SCREEN
+        counters = {"visited": 0, "collected": 0, "capped": False}
+
+        def safely(call, default=None):
+            try:
+                return call()
+            except Exception:
+                return default
+
+        def children(obj):
+            count = safely(obj.get_child_count, 0) or 0
+            for index in range(min(count, 500)):
+                child = safely(lambda i=index: obj.get_child_at_index(i))
+                if child is not None:
+                    yield child
+
+        def states(obj):
+            return safely(obj.get_state_set)
+
+        def has(obj, wanted) -> bool:
+            state_set = states(obj)
+            return bool(state_set is not None
+                        and safely(lambda: state_set.contains(wanted)))
+
+        def rect_of(obj):
+            component = safely(obj.get_component_iface)
+            if component is None:
+                return None
+            rect = safely(lambda: component.get_extents(screen))
+            if rect is None:
+                return None
+            return [rect.x, rect.y, rect.width, rect.height]
+
+        def text_of(obj) -> str:
+            iface = safely(obj.get_text_iface)
+            if iface is None:
+                return ""
+            count = safely(iface.get_character_count, 0) or 0
+            if count <= 0:
+                return ""
+            return safely(lambda: iface.get_text(0, min(count, 8000)), "") or ""
+
+        def element_of(obj) -> dict | None:
+            rect = rect_of(obj)
+            if not rect or rect[2] <= 0 or rect[3] <= 0:
+                return None
+            role_name = (safely(obj.get_role_name, "") or "").lower()
+            password = "password" in role_name
+            element = {
+                "role": role_name, "name": safely(obj.get_name, "") or "",
+                "rect": rect, "password": password,
+                "enabled": has(obj, state.SENSITIVE) or has(obj, state.ENABLED),
+            }
+            if has(obj, state.CHECKED):
+                element["state"] = "checked"
+            elif has(obj, state.SELECTED):
+                element["state"] = "selected"
+            if not password:            # a password entry is never read
+                role = normalise_role(role_name)
+                if role in ("document", "terminal"):
+                    element["text"] = text_of(obj)
+                elif role == "edit":
+                    element["value"] = text_of(obj)
+                elif role in ("text", "heading") and not element["name"]:
+                    element["name"] = _one_line(text_of(obj))
+            return element
+
+        def walk(obj, depth, elements):
+            if depth > 20:
+                return
+            for child in children(obj):
+                counters["visited"] += 1
+                if counters["visited"] > max(2000, limit * 8) \
+                        or counters["collected"] >= limit:
+                    counters["capped"] = True
+                    return
+                if not has(child, state.SHOWING):
+                    continue            # hidden subtree, and everything in it
+                element = element_of(child)
+                if element:
+                    elements.append(element)
+                    counters["collected"] += 1
+                walk(child, depth + 1, elements)
+
+        windows = []
+        desktop = Atspi.get_desktop(0)
+        for app in children(desktop):
+            app_name = (safely(app.get_name, "") or "").lower()
+            for window in children(app):
+                role_name = (safely(window.get_role_name, "") or "").lower()
+                if role_name not in ("frame", "dialog", "alert", "window",
+                                     "file chooser", "color chooser"):
+                    continue
+                if not has(window, state.SHOWING):
+                    continue
+                rect = rect_of(window)
+                if not rect:
+                    continue
+                windows.append({
+                    "title": safely(window.get_name, "") or "",
+                    "app": app_name, "rect": rect,
+                    "active": has(window, state.ACTIVE),
+                    "_object": window, "elements": []})
+        note = None
+        windows.sort(key=lambda w: not w["active"])
+        if scope == "active" and windows:
+            if not windows[0]["active"]:
+                note = ("no window reported itself active to AT-SPI, so this "
+                        "is the first showing window")
+            windows = windows[:1]
+        for window in windows[:25]:
+            walk(window.pop("_object"), 0, window["elements"])
+        for window in windows[25:]:
+            window.pop("_object", None)
+        return {"source": "atspi", "note": note,
+                "capped": counters["capped"] or len(windows) > 25,
+                "windows": windows[:25]}
+
+    def _active_window_id(self) -> int | None:
+        if not self.xdotool:
+            return None
+        try:
+            out = _decode_output(self._run([self.xdotool, "getactivewindow"],
+                                           timeout=5).stdout).strip()
+            return int(out)
+        except (RuntimeError, ValueError):
+            return None
+
+    def _window_list_tree(self, scope: str) -> dict:
+        active = self._active_window_id()
+        wmctrl = self._which("wmctrl")
+        windows = []
+        if wmctrl:
+            # wmctrl -lxG: id desktop x y w h class host title...
+            out = _decode_output(self._run([wmctrl, "-lxG"], timeout=5).stdout)
+            for line in out.splitlines():
+                parts = line.split(None, 8)
+                if len(parts) < 8:
+                    continue
+                try:
+                    window_id, desktop = int(parts[0], 16), int(parts[1])
+                    rect = [int(parts[2]), int(parts[3]),
+                            int(parts[4]), int(parts[5])]
+                except ValueError:
+                    continue
+                if desktop < 0 and window_id != active:
+                    continue        # panels and the desktop itself
+                windows.append({
+                    "title": parts[8] if len(parts) > 8 else "",
+                    "app": parts[6].rsplit(".", 1)[-1].lower(),
+                    "rect": rect, "active": window_id == active,
+                    "elements": []})
+        elif self.xdotool:
+            try:
+                out = _decode_output(self._run(
+                    [self.xdotool, "search", "--onlyvisible", "--name", "."],
+                    timeout=10).stdout)
+            except RuntimeError:
+                out = ""        # xdotool exits 1 for "no window matched"
+            for raw in out.split()[:25]:
+                if not raw.isdigit():
+                    continue
+                try:
+                    title = _decode_output(self._run(
+                        [self.xdotool, "getwindowname", raw],
+                        timeout=5).stdout).strip()
+                    geometry = _decode_output(self._run(
+                        [self.xdotool, "getwindowgeometry", "--shell", raw],
+                        timeout=5).stdout)
+                    app = _decode_output(self._run(
+                        [self.xdotool, "getwindowclassname", raw],
+                        timeout=5).stdout).strip().lower()
+                except RuntimeError:
+                    continue        # a window that closed while we looked
+                values = dict(re.findall(r"^(\w+)=(-?\d+)$", geometry,
+                                         flags=re.MULTILINE))
+                if not title or not {"X", "Y", "WIDTH", "HEIGHT"} <= set(values):
+                    continue
+                windows.append({
+                    "title": title, "app": app,
+                    "rect": [int(values["X"]), int(values["Y"]),
+                             int(values["WIDTH"]), int(values["HEIGHT"])],
+                    "active": int(raw) == active, "elements": []})
+        else:
+            raise ApiError(501, "neither AT-SPI, wmctrl nor xdotool is "
+                                "available, so even the window list cannot "
+                                "be read; use /screenshot")
+        windows.sort(key=lambda w: not w["active"])
+        if scope == "active" and windows:
+            windows = windows[:1]
+        return {"source": "window-list", "windows": windows[:25]}
+
 
     # -- mouse --------------------------------------------------------------
     def mouse_move(self, x, y):
@@ -1362,6 +2770,12 @@ class Agent:
                                      self.config.get("allow_commands") is True)
         self._state = self._read_json(self.state_dir / "state.json")
 
+        self._perception_lock = threading.Lock()
+        self._ui_snapshot: dict | None = None
+        self._baseline: dict | None = None
+        self._baseline_generation = 0
+        self._baseline_thread: threading.Thread | None = None
+
         self._pairing_code: str | None = None
         self._pairing_expires = 0.0
         self._pairing_attempts = 0
@@ -1492,12 +2906,253 @@ class Agent:
         digest = hashlib.sha256(presented.encode()).hexdigest()
         return hmac.compare_digest(digest, stored)
 
+    # -- reading the screen cheaply ----------------------------------------
+    # Two things are remembered between calls, both in memory only: the
+    # last UI snapshot (so "e12" means something, for two minutes) and
+    # the last frame's tile hashes (never the frame).  Restarting the
+    # agent forgets both, which is the right behaviour for a program the
+    # owner stops by closing a window.
+
+    def ui_snapshot(self, scope: str = "active",
+                    interactive_only: bool = False,
+                    max_elements: int = UI_DEFAULT_MAX) -> dict:
+        limit = min(UI_COLLECT_MAX, max(300, max_elements * 3))
+        snapshot = normalise_ui(self.backend.ui_tree(scope, limit), scope,
+                                interactive_only)
+        with self._perception_lock:
+            self._ui_snapshot = snapshot
+        return snapshot
+
+    def resolve_element(self, body: dict) -> tuple[dict, dict]:
+        """{"id": "e12"} or {"name": "Yes", ...} -> (snapshot, element).
+
+        An id only ever means the last snapshot, and only while it is
+        fresh: clicking where a button was five minutes ago is how an
+        assistant clicks the wrong thing confidently.  A name is looked
+        up in a fresh tree, and several matches are a 409 with the
+        candidates -- their ids work, because that fresh tree is now the
+        stored snapshot -- never a silent guess.
+        """
+        element_id = body.get("id")
+        name = body.get("name")
+        if element_id is not None and name is not None:
+            raise ApiError(400, "give either id or name, not both")
+        if element_id is not None:
+            if not isinstance(element_id, str) \
+                    or not re.fullmatch(r"e\d{1,6}", element_id):
+                raise ApiError(400, "id must look like 'e12', from a /ui answer")
+            with self._perception_lock:
+                snapshot = self._ui_snapshot
+            if snapshot is None:
+                raise ApiError(409, "there is no UI snapshot yet, so "
+                                    f"{element_id} means nothing; GET /ui first")
+            age = time.time() - snapshot["taken_at"]
+            if age > UI_SNAPSHOT_TTL:
+                raise ApiError(409, f"the UI snapshot is {int(age)} seconds "
+                                    "old and its ids may have moved; "
+                                    "GET /ui again")
+            wanted_hash = body.get("hash")
+            if wanted_hash is not None and wanted_hash != snapshot["hash"]:
+                raise ApiError(409, "that hash is not the stored snapshot's; "
+                                    "GET /ui again and use its ids")
+            for window in snapshot["windows"]:
+                for element in window["elements"]:
+                    if element["id"] == element_id:
+                        return snapshot, element
+            raise ApiError(404, f"no element {element_id} in the last "
+                                "UI snapshot; GET /ui again")
+        if not isinstance(name, str) or not name.strip():
+            raise ApiError(400, "give id (from a /ui answer) or name")
+        if len(name) > 200:
+            raise ApiError(400, "name is too long")
+        role = body.get("role")
+        if role is not None and not isinstance(role, str):
+            raise ApiError(400, "role must be a string")
+        scope = _scope(body.get("scope"), "active")
+        snapshot = self.ui_snapshot(scope)
+        matches = find_elements(snapshot, name, role,
+                                exact=body.get("exact") is True)
+        if not matches:
+            raise ApiError(404, f"no element called {_clip(_one_line(name), 60)!r}"
+                                + (f" with role {role!r}" if role else "")
+                                + f" in the {scope} window(s); GET /ui to see "
+                                  "what is there")
+        if len(matches) > 1:
+            titles = {w["id"]: w["title"] for w in snapshot["windows"]}
+            raise ApiError(
+                409, f"{len(matches)} elements match "
+                     f"{_clip(_one_line(name), 60)!r}; click one by id",
+                hash=snapshot["hash"],
+                candidates=[element_small(e)
+                            | {"window": _clip(titles.get(e["window"], ""), 60)}
+                            for e in matches[:10]])
+        return snapshot, matches[0]
+
+    def click_element(self, element: dict, button: str = "left",
+                      count: int = 1) -> dict:
+        if not element["enabled"]:
+            raise ApiError(409, f"{element['role']} "
+                                f"{_clip(element['name'], 60)!r} is disabled")
+        x, y = element["center"]
+        self.backend.mouse_click(x, y, button, count)
+        return element_small(element)
+
+    # -- tile hashes ---------------------------------------------------------
+    @staticmethod
+    def _baseline_of(x, y, width, height, bgra) -> dict:
+        return {"x": x, "y": y, "width": width, "height": height,
+                "cols": SCREEN_TILE_COLS, "rows": SCREEN_TILE_ROWS,
+                "tiles": tile_hashes(width, height, bgra),
+                "taken_at": time.time()}
+
+    def remember_frame(self, x, y, width, height, bgra) -> None:
+        """A screenshot the client has seen is the new baseline."""
+        baseline = self._baseline_of(x, y, width, height, bgra)
+        with self._perception_lock:
+            self._baseline_generation += 1
+            self._baseline = baseline
+
+    def remember_png_later(self, png: bytes, x: int, y: int) -> None:
+        """Baseline a Linux passthrough screenshot without delaying it.
+
+        The PNG goes to the client at once; decoding it in pure Python
+        just to hash tiles happens in a thread, and /screen/changes waits
+        for that thread rather than comparing against something older.  A
+        generation number stops a slow thread from overwriting a newer
+        frame's baseline with its own.
+        """
+        with self._perception_lock:
+            self._baseline_generation += 1
+            generation = self._baseline_generation
+
+        def decode_and_remember():
+            try:
+                width, height, bgra = decode_png_bgra(png)
+            except Exception:
+                return          # no baseline is an honest, handled state
+            baseline = self._baseline_of(x, y, width, height, bgra)
+            with self._perception_lock:
+                if self._baseline_generation == generation:
+                    self._baseline = baseline
+
+        thread = threading.Thread(target=decode_and_remember, daemon=True,
+                                  name="techseba-bridge-baseline")
+        with self._perception_lock:
+            self._baseline_thread = thread
+        thread.start()
+
+    def screen_changes(self) -> dict:
+        """What moved since the last frame this agent saw, in a few bytes.
+
+        The frame just captured always becomes the new baseline, so a
+        second call after a change answers "unchanged" instead of
+        reporting the same dialog for ever.
+        """
+        with self._perception_lock:
+            thread = self._baseline_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=30)
+        x, y, width, height, bgra = self.backend.capture_pixels()
+        current = self._baseline_of(x, y, width, height, bgra)
+        with self._perception_lock:
+            previous = self._baseline
+            self._baseline_generation += 1
+            self._baseline = current
+        if previous is None:
+            return {"changed": False, "baseline_set": True,
+                    "note": "no earlier frame to compare with; this frame "
+                            "is the baseline now, so the next call can say "
+                            "what changed"}
+        return compare_tiles(previous, current)
+
+    # -- waiting, here instead of in the client's token budget ---------------
+    def _wait_once(self, condition: dict) -> dict | None:
+        kind = condition["kind"]
+        if kind == "changed":
+            changes = self.screen_changes()
+            return {"changes": changes} if changes["changed"] else None
+        snapshot = self.ui_snapshot(condition["scope"])
+        if kind == "window":
+            wanted = condition["value"].casefold()
+            for window in snapshot["windows"]:
+                if wanted in f"{window['title']} {window['app']}".casefold():
+                    return {"window": {k: window[k] for k in
+                                       ("id", "title", "app", "rect")},
+                            "hash": snapshot["hash"]}
+            return None
+        if kind == "element":
+            matches = find_elements(snapshot, condition["value"],
+                                    condition.get("role"))
+            if not matches:
+                return None
+            answer = {"element": element_small(matches[0]),
+                      "hash": snapshot["hash"]}
+            if len(matches) > 1:
+                answer["matches"] = len(matches)
+            return answer
+        wanted = condition["value"].casefold()          # text
+        for window, element, haystack in ui_searchable(snapshot):
+            if wanted in haystack.casefold():
+                if element is not None:
+                    return {"element": element_small(element),
+                            "hash": snapshot["hash"]}
+                return {"window": {k: window[k] for k in
+                                   ("id", "title", "app", "rect")},
+                        "hash": snapshot["hash"]}
+        return None
+
+    def wait_for(self, condition: dict, timeout: float,
+                 poll: float) -> dict:
+        """Wait on the owner's PC, where looking is free.
+
+        Not finding it is an answer, not an error: the client asked a
+        question about the screen and the screen said no.  PAUSED, on the
+        other hand, stops a wait in progress at once -- the owner reaching
+        for the off switch should not have to wait out somebody's timeout.
+        """
+        started = time.monotonic()
+        deadline = started + timeout
+        while True:
+            if self.paused:
+                raise ApiError(403, "the owner has paused Techseba Bridge")
+            checked_at = time.monotonic()
+            found = self._wait_once(condition)
+            waited = round((time.monotonic() - started) * 1000)
+            if found is not None:
+                return {"found": True, "waited_ms": waited, **found}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"found": False, "waited_ms": waited,
+                        "timeout": timeout}
+            # Poll is the gap between looks, and a UI Automation look can
+            # itself take longer than the gap asked for.
+            time.sleep(max(0.0, min(remaining,
+                                    poll - (time.monotonic() - checked_at))))
+
+
     # -- what this machine is ----------------------------------------------
     def info(self) -> dict:
         x, y, width, height = self.backend.screen_geometry()
         # Capabilities are what this machine can really do right now --
         # on Wayland, mouse/keyboard are absent and limitations says why.
-        capabilities = self.backend.capabilities() + ["files"]
+        capabilities = list(self.backend.capabilities())
+        # The 0.3.0 reading endpoints, only where they are real: no "ui"
+        # on a Wayland session without AT-SPI, no "actions" where input
+        # itself is unavailable.  /observe is offered wherever there is
+        # anything to observe with, because "you need a screenshot" is
+        # one of its honest answers.
+        can_read_ui = self.backend.ui_available()
+        if can_read_ui:
+            capabilities += ["ui", "text"]
+        if can_read_ui or "screenshot" in capabilities:
+            capabilities += ["observe", "wait"]
+        if "screenshot" in capabilities:
+            capabilities.append("screen-changes")
+        if self.backend.input_available:
+            capabilities.append("actions")
+            if can_read_ui:
+                capabilities.append("ui-click")
+        capabilities.append("files")
         if self.commands_enabled:
             capabilities.append("command")
         known = width > 0 and height > 0
@@ -1563,9 +3218,18 @@ class Agent:
 # --------------------------------------------------------------------------
 
 # Endpoints that still answer while PAUSED, and endpoints too noisy or too
-# self-referential to write into the audit log.
+# self-referential to write into the audit log.  The 0.3.0 reading
+# endpoints are deliberately NOT here: a screenshot has always been
+# refused while paused, and the text of the owner's screen is the owner's
+# screen.  Pausing means stop looking as well as stop touching; /info
+# still answers so a client can be told, plainly, that it is paused.
 UNPAUSED_PATHS = {"/health", "/info"}
 UNLOGGED_ACTIONS = {"health", "info", "log"}
+# Errors from these are logged by status only.  "no element called
+# 'Salary review - Imran'" is a fine answer to the client that asked and
+# a poor thing to leave in a log file for ever.
+QUIET_ERROR_ACTIONS = {"ui", "ui.click", "text", "observe", "wait",
+                       "actions", "screen.changes"}
 
 
 def _int_field(body: dict, name: str, default=None,
@@ -1588,6 +3252,113 @@ def _button(body: dict) -> str:
     if button not in ("left", "right", "middle"):
         raise ApiError(400, "button must be left, right or middle")
     return button
+
+
+def _scope(value: object, default: str = "active") -> str:
+    if value is None:
+        return default
+    if value not in ("active", "all"):
+        raise ApiError(400, "scope must be 'active' or 'all'")
+    return str(value)
+
+
+def _query_int(query: dict, name: str, default: int, minimum: int,
+               maximum: int) -> int:
+    raw = query.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ApiError(400, f"{name} must be an integer")
+    if not minimum <= value <= maximum:
+        raise ApiError(400, f"{name} must be between {minimum} and {maximum}")
+    return value
+
+
+def _query_bool(query: dict, name: str, default: bool = False) -> bool:
+    raw = query.get(name)
+    if raw is None or raw == "":
+        return default
+    if str(raw).lower() in ("1", "true", "yes"):
+        return True
+    if str(raw).lower() in ("0", "false", "no"):
+        return False
+    raise ApiError(400, f"{name} must be 0 or 1")
+
+
+def _answer_format(query: dict) -> str:
+    value = query.get("format", "text")
+    if value not in ("text", "json"):
+        raise ApiError(400, "format must be 'text' or 'json'")
+    return value
+
+
+def _number_field(body: dict, name: str, default: float, minimum: float,
+                  maximum: float) -> float:
+    value = body.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ApiError(400, f"{name} must be a number")
+    if not minimum <= float(value) <= maximum:
+        raise ApiError(400, f"{name} must be between {minimum} and {maximum}")
+    return float(value)
+
+
+def _wait_condition(body: dict) -> dict:
+    """Exactly one of text / window / element / changed, and its scope."""
+    present = [kind for kind in ("text", "window", "element", "changed")
+               if body.get(kind) is not None]
+    if len(present) != 1:
+        raise ApiError(400, "give exactly one of text, window, element "
+                            "or changed")
+    kind = present[0]
+    role = body.get("role")
+    if role is not None and not isinstance(role, str):
+        raise ApiError(400, "role must be a string")
+    if kind == "changed":
+        if body["changed"] is not True:
+            raise ApiError(400, "changed must be true")
+        return {"kind": "changed", "value": None, "role": None,
+                "scope": "active"}
+    value = body[kind]
+    if not isinstance(value, str) or not value.strip() or len(value) > 200:
+        raise ApiError(400, f"{kind} must be a non-empty string of at most "
+                            "200 characters")
+    # Looking for a window means looking at all of them; looking for an
+    # element or some text usually means the one in front, and that is
+    # also much the cheaper tree to gather every half second.
+    return {"kind": kind, "value": value.strip(), "role": role,
+            "scope": _scope(body.get("scope"),
+                            "all" if kind == "window" else "active")}
+
+
+def _wait_timing(body: dict,
+                 max_timeout: float = WAIT_MAX_TIMEOUT) -> tuple[float, float]:
+    return (_number_field(body, "timeout", WAIT_DEFAULT_TIMEOUT, 0,
+                          max_timeout),
+            _number_field(body, "poll", WAIT_DEFAULT_POLL, 0.05, 5))
+
+
+def _validate_open_target(target: object) -> str:
+    """One gate for /open and for a batched open, so they cannot drift."""
+    if not isinstance(target, str) or not target.strip():
+        raise ApiError(400, "target must be a non-empty string")
+    target = target.strip()
+    if len(target) > 2048 or any(c in target for c in "\r\n\x00"):
+        raise ApiError(400, "target is too long or contains control characters")
+    if "://" in target and not re.match(r"(?i)^https?://", target):
+        raise ApiError(400, "only http:// and https:// URLs can be opened")
+    if re.match(r"(?i)^(javascript|data|vbscript|file|shell):", target):
+        raise ApiError(400, "that kind of target cannot be opened")
+    return target
+
+
+def _validate_type_text(text: object) -> str:
+    if not isinstance(text, str) or text == "":
+        raise ApiError(400, "text must be a non-empty string")
+    if len(text) > MAX_TYPE_CHARS:
+        raise ApiError(413, f"text is longer than {MAX_TYPE_CHARS} characters")
+    return text
 
 
 def _decode_output(raw: bytes | None) -> str:
@@ -1699,14 +3470,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._dispatch(method, path, query, action)
         except ApiError as error:
             if action not in UNLOGGED_ACTIONS and not getattr(self, "_audited", False):
-                self.agent.audit(action, self.peer,
-                                 outcome=f"error {error.status}: {error.message}")
+                self.agent.audit(
+                    action, self.peer,
+                    outcome=f"error {error.status}" if action in QUIET_ERROR_ACTIONS
+                    else f"error {error.status}: {error.message}")
             self._json(error.status, {"error": error.message, **error.extra})
         except (BrokenPipeError, ConnectionResetError):
             pass    # the client went away mid-answer; nothing to fix here
         except Exception as error:      # never leak a traceback to the wire
-            self.agent.audit(action, self.peer,
-                             outcome=f"error 500: {type(error).__name__}: {error}")
+            self.agent.audit(
+                action, self.peer,
+                outcome=f"error 500: {type(error).__name__}"
+                if action in QUIET_ERROR_ACTIONS
+                else f"error 500: {type(error).__name__}: {error}")
             try:
                 self._json(500, {"error": f"{type(error).__name__}: {error}"})
             except OSError:
@@ -1752,6 +3528,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
             ("POST", "/files/upload"): lambda: self._upload(query),
             ("POST", "/command"): lambda: self._command(),
             ("GET", "/log"): lambda: self._log(query),
+            ("GET", "/ui"): lambda: self._ui(query),
+            ("POST", "/ui/click"): lambda: self._ui_click(),
+            ("GET", "/text"): lambda: self._screen_text(query),
+            ("GET", "/screen/changes"): lambda: self._screen_changes(),
+            ("POST", "/wait"): lambda: self._wait(),
+            ("POST", "/actions"): lambda: self._actions(),
+            ("GET", "/observe"): lambda: self._observe(query),
         }
         handler = routes.get((method, path))
         if handler is None:
@@ -1760,22 +3543,80 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     # -- screen and input --------------------------------------------------
     def _screenshot(self, query: dict):
+        """The whole screen, a preview, or one region at full resolution.
+
+        ``preview=1`` is about 640 pixels wide -- enough to see what kind
+        of thing is on screen.  ``region=x,y,w,h`` is that rectangle of
+        the virtual screen and nothing else, which is what an AI wants
+        after /screen/changes has told it where to look; it is clamped to
+        the screen, and X-Region-* says what was really sent, so a click
+        in the picture can be turned back into a click on the PC.
+        ``max_width`` behaves exactly as it always has, and combines with
+        either.  Every screenshot also becomes the change-detection
+        baseline, because it is the last frame the client has seen.
+        """
         max_width = None
         if query.get("max_width"):
+            max_width = _query_int(query, "max_width", 0, 50, 20_000)
+        preview = _query_bool(query, "preview")
+        if preview:
+            max_width = min(max_width, PREVIEW_WIDTH) if max_width \
+                else PREVIEW_WIDTH
+        region = None
+        if query.get("region"):
+            parts = str(query["region"]).split(",")
             try:
-                max_width = int(query["max_width"])
+                region = [int(part) for part in parts]
             except ValueError:
-                raise ApiError(400, "max_width must be an integer")
-            if not 50 <= max_width <= 20_000:
-                raise ApiError(400, "max_width must be between 50 and 20000")
-        (x, y, width, height, image_w, image_h, png) = \
-            self.agent.backend.screenshot(max_width)
+                region = []
+            if len(region) != 4 or region[2] <= 0 or region[3] <= 0 \
+                    or any(abs(part) > 100_000 for part in region):
+                raise ApiError(400, "region must be x,y,w,h with a positive "
+                                    "width and height, in virtual-screen "
+                                    "pixels")
+        backend = self.agent.backend
+        headers = {}
+        if region is None and max_width is None and not backend.cheap_pixels:
+            # Linux, plain screenshot: the tool's own PNG, at once, with
+            # the tile hashes worked out behind it (see remember_png_later).
+            (x, y, width, height, image_w, image_h, png) = backend.screenshot()
+            self.agent.remember_png_later(png, x, y)
+            origin_x, origin_y = x, y
+        else:
+            x, y, width, height, bgra = backend.capture_pixels()
+            self.agent.remember_frame(x, y, width, height, bgra)
+            if region is None:
+                origin_x, origin_y = x, y
+                image_w, image_h, png = screenshot_png(width, height, bgra,
+                                                       max_width)
+            else:
+                left = max(region[0], x)
+                top = max(region[1], y)
+                right = min(region[0] + region[2], x + width)
+                bottom = min(region[1] + region[3], y + height)
+                if right <= left or bottom <= top:
+                    raise ApiError(400, f"that region is outside the screen "
+                                        f"({width}x{height} at {x},{y})")
+                crop_w, crop_h = right - left, bottom - top
+                cropped = crop_bgra(width, height, bgra, left - x, top - y,
+                                    crop_w, crop_h)
+                origin_x, origin_y = left, top
+                headers = {"X-Region-X": left, "X-Region-Y": top,
+                           "X-Region-Width": crop_w,
+                           "X-Region-Height": crop_h}
+                image_w, image_h, png = screenshot_png(crop_w, crop_h, cropped,
+                                                       max_width)
         self.agent.audit("screenshot", self.peer,
-                         screen=f"{width}x{height}", image=f"{image_w}x{image_h}")
+                         screen=f"{width}x{height}",
+                         image=f"{image_w}x{image_h}",
+                         **({"region": region} if region else {}),
+                         **({"preview": True} if preview else {}))
         self._send(200, png, "image/png", {
             "X-Screen-Width": width, "X-Screen-Height": height,
             "X-Image-Width": image_w, "X-Image-Height": image_h,
             "X-Screen-X": x, "X-Screen-Y": y,
+            "X-Image-Origin-X": origin_x, "X-Image-Origin-Y": origin_y,
+            **headers,
         })
 
     def _mouse_move(self):
@@ -1816,11 +3657,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def _keyboard_type(self):
         body = self._body_json()
-        text = body.get("text")
-        if not isinstance(text, str) or text == "":
-            raise ApiError(400, "text must be a non-empty string")
-        if len(text) > MAX_TYPE_CHARS:
-            raise ApiError(413, f"text is longer than {MAX_TYPE_CHARS} characters")
+        text = _validate_type_text(body.get("text"))
         self.agent.backend.type_text(text)
         # Character count only.  The text itself never reaches the log,
         # the console, or an error message.
@@ -1837,19 +3674,318 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def _open(self):
         body = self._body_json()
-        target = body.get("target")
-        if not isinstance(target, str) or not target.strip():
-            raise ApiError(400, "target must be a non-empty string")
-        target = target.strip()
-        if len(target) > 2048 or any(c in target for c in "\r\n\x00"):
-            raise ApiError(400, "target is too long or contains control characters")
-        if "://" in target and not re.match(r"(?i)^https?://", target):
-            raise ApiError(400, "only http:// and https:// URLs can be opened")
-        if re.match(r"(?i)^(javascript|data|vbscript|file|shell):", target):
-            raise ApiError(400, "that kind of target cannot be opened")
+        target = _validate_open_target(body.get("target"))
         self.agent.backend.open_target(target)
         self.agent.audit("open", self.peer, target=target)
         self._ok()
+
+    # -- reading the screen cheaply (0.3.0) --------------------------------
+    # Audit lines for all of these carry counts, roles and coordinates --
+    # never the text that was on the screen, never what was waited for,
+    # never an element's name.  The log should show the owner that the
+    # assistant looked, and where it clicked, without becoming a second
+    # copy of everything it saw.
+
+    def _send_text(self, text: str):
+        self._send(200, text.encode("utf-8"), "text/plain; charset=utf-8")
+
+    def _ui(self, query: dict):
+        scope = _scope(query.get("scope"))
+        max_elements = _query_int(query, "max", UI_DEFAULT_MAX, 1,
+                                  UI_MAX_ELEMENTS)
+        interactive = _query_bool(query, "interactive")
+        answer_format = _answer_format(query)
+        snapshot = self.agent.ui_snapshot(scope, interactive, max_elements)
+        since = query.get("since")
+        if since and since == snapshot["hash"]:
+            # The cheapest useful answer there is.
+            self.agent.audit("ui", self.peer, scope=scope,
+                             source=snapshot["source"], unchanged=True)
+            if answer_format == "json":
+                self._json(200, {"changed": False, "hash": snapshot["hash"]})
+            else:
+                self._send_text(f"unchanged {snapshot['hash']}\n")
+            return
+        self.agent.audit("ui", self.peer, scope=scope,
+                         source=snapshot["source"],
+                         elements=snapshot["count"],
+                         windows=len(snapshot["windows"]))
+        if answer_format == "json":
+            self._json(200, {"changed": True}
+                       | ui_json(snapshot, max_elements))
+        else:
+            self._send_text(ui_text(snapshot, max_elements))
+
+    def _ui_click(self):
+        body = self._body_json()
+        button = _button(body)
+        count = _int_field(body, "count", default=1, minimum=1, maximum=3)
+        snapshot, element = self.agent.resolve_element(body)
+        clicked = self.agent.click_element(element, button, count)
+        self.agent.audit("ui.click", self.peer, role=element["role"],
+                         x=element["center"][0], y=element["center"][1],
+                         button=button, count=count,
+                         by="id" if body.get("id") else "name")
+        self._json(200, {"ok": True, "clicked": clicked,
+                         "hash": snapshot["hash"]})
+
+    def _screen_text(self, query: dict):
+        scope = _scope(query.get("scope"))
+        max_chars = _query_int(query, "max_chars", TEXT_DEFAULT_MAX_CHARS,
+                               100, MAX_TEXT_CHARS)
+        snapshot = self.agent.ui_snapshot(scope)
+        text = ui_plain_text(snapshot, max_chars)
+        self.agent.audit("text", self.peer, scope=scope,
+                         source=snapshot["source"], characters=len(text))
+        self._send_text(text)
+
+    def _screen_changes(self):
+        changes = self.agent.screen_changes()
+        self.agent.audit("screen.changes", self.peer,
+                         changed=changes["changed"],
+                         percent=changes.get("percent", 0))
+        self._json(200, changes)
+
+    def _wait(self):
+        body = self._body_json()
+        condition = _wait_condition(body)
+        timeout, poll = _wait_timing(body)
+        answer = self.agent.wait_for(condition, timeout, poll)
+        self.agent.audit("wait", self.peer, kind=condition["kind"],
+                         found=answer["found"],
+                         waited_ms=answer["waited_ms"])
+        self._json(200, answer)
+
+    def _observe(self, query: dict):
+        """The default first call: elements if they are enough, and an
+        honest "you need a screenshot" if they are not.
+
+        A machine that cannot read elements at all is not an error here --
+        it is exactly the case this endpoint exists to route around.
+        """
+        scope = _scope(query.get("scope"))
+        max_chars = _query_int(query, "max_chars", OBSERVE_DEFAULT_MAX_CHARS,
+                               200, MAX_TEXT_CHARS)
+        max_elements = _query_int(query, "max", UI_DEFAULT_MAX, 1,
+                                  UI_MAX_ELEMENTS)
+        answer_format = _answer_format(query)
+        snapshot, reason = None, None
+        try:
+            snapshot = self.agent.ui_snapshot(scope, False, max_elements)
+        except ApiError as error:
+            if error.status != 501:
+                raise
+            reason = error.message
+        hint = ("GET /screenshot?preview=1 first, then "
+                "/screenshot?region=x,y,w,h for the part that matters")
+
+        if snapshot is not None and ui_is_rich(snapshot):
+            text = "mode: ui\n" + ui_text(snapshot, max_elements)
+            if len(text) > max_chars:
+                marker = ("# truncated to max_chars; GET /ui with "
+                          "interactive=1, or a larger max_chars\n")
+                cut = text.rfind("\n", 0, max(0, max_chars - len(marker)))
+                text = text[:cut + 1 if cut > 0 else max_chars] + marker
+            self.agent.audit("observe", self.peer, mode="ui",
+                             source=snapshot["source"],
+                             elements=snapshot["count"])
+            if answer_format == "json":
+                self._json(200, {"mode": "ui", "hash": snapshot["hash"],
+                                 "source": snapshot["source"],
+                                 "count": snapshot["count"],
+                                 "ui": text.split("\n", 1)[1]})
+            else:
+                self._send_text(text)
+            return
+
+        if reason is None:
+            reason = ("the window exposes almost no accessibility elements "
+                      "(a canvas, a game, video, or a custom-drawn program), "
+                      "so elements would be a guess")
+            if snapshot is not None and snapshot.get("note"):
+                reason += "; " + snapshot["note"]
+        windows = [{k: w[k] for k in ("id", "title", "app", "rect", "active")}
+                   for w in (snapshot["windows"] if snapshot else [])]
+        self.agent.audit("observe", self.peer, mode="screenshot-needed",
+                         windows=len(windows))
+        if answer_format == "json":
+            self._json(200, {"mode": "screenshot-needed", "reason": reason,
+                             "windows": windows, "hint": hint})
+            return
+        lines = ["mode: screenshot-needed", f"reason: {reason}"]
+        for window in windows:
+            lines.append(
+                f"{window['id']} {_quoted(window['title'], 120)}"
+                + (f" app={window['app']}" if window["app"] else "")
+                + f" {_rect_text(window['rect'])}"
+                + (" active" if window["active"] else ""))
+        lines.append(f"hint: {hint}")
+        self._send_text("\n".join(lines) + "\n")
+
+    # -- batched actions ------------------------------------------------------
+    def _run_action(self, action: dict, deadline: float) -> dict:
+        do = action.get("do")
+        backend = self.agent.backend
+        if do == "click":
+            button = _button(action)
+            count = _int_field(action, "count", default=1, minimum=1,
+                               maximum=3)
+            if action.get("id") is not None or action.get("name") is not None:
+                _, element = self.agent.resolve_element(action)
+                return {"clicked": self.agent.click_element(element, button,
+                                                            count)}
+            backend.mouse_click(_int_field(action, "x"),
+                                _int_field(action, "y"), button, count)
+            return {}
+        if do == "type":
+            text = _validate_type_text(action.get("text"))
+            backend.type_text(text)
+            return {"chars": len(text)}     # the text itself, never
+        if do == "key":
+            backend.key_press(normalise_key(action.get("key")),
+                              normalise_modifiers(action.get("modifiers")))
+            return {}
+        if do == "scroll":
+            amount = _int_field(action, "amount", minimum=-100, maximum=100)
+            if amount == 0:
+                raise ApiError(400, "amount must not be 0")
+            if action.get("x") is None and action.get("y") is None:
+                x, y, width, height = backend.screen_geometry()
+                if width <= 0 or height <= 0:
+                    raise ApiError(400, "give x and y to scroll at; the "
+                                        "screen size is not known yet")
+                x, y = x + width // 2, y + height // 2
+            else:
+                x, y = _int_field(action, "x"), _int_field(action, "y")
+            backend.mouse_scroll(x, y, amount)
+            return {}
+        if do == "move":
+            backend.mouse_move(_int_field(action, "x"),
+                               _int_field(action, "y"))
+            return {}
+        if do == "drag":
+            backend.mouse_drag(
+                *[_int_field(action, name)
+                  for name in ("x1", "y1", "x2", "y2")], _button(action))
+            return {}
+        if do == "open":
+            backend.open_target(_validate_open_target(action.get("target")))
+            return {}
+        if do == "sleep":
+            # ms is the protocol's field; seconds is accepted too, under
+            # the same cap, because half the world writes it that way and
+            # failing a batch over it helps nobody.
+            if action.get("ms") is None and action.get("seconds") is not None:
+                milliseconds = round(_number_field(
+                    action, "seconds", 0, 0, SLEEP_MAX_MS / 1000) * 1000)
+            else:
+                milliseconds = _int_field(action, "ms", minimum=0,
+                                          maximum=SLEEP_MAX_MS)
+            time.sleep(min(milliseconds / 1000,
+                           max(0.0, deadline - time.monotonic())))
+            return {}
+        if do == "wait":
+            condition = _wait_condition(action)
+            timeout, poll = _wait_timing(action)
+            timeout = min(timeout, max(0.0, deadline - time.monotonic()))
+            answer = self.agent.wait_for(condition, timeout, poll)
+            if not answer["found"]:
+                raise ApiError(408, f"wait timed out after "
+                                    f"{answer['waited_ms']} ms "
+                                    f"({condition['kind']} not found)")
+            return {k: answer[k] for k in ("waited_ms", "element", "window",
+                                           "changes") if k in answer}
+        if do == "command":
+            # Commands keep their own door, with the owner's own switch on
+            # it and their own audit line.  A batch must never become a
+            # second, quieter way in.
+            raise ApiError(400, "command is not allowed in a batch; "
+                                "POST /command separately")
+        if do == "screenshot":
+            raise ApiError(400, "screenshot is not allowed in a batch (it "
+                                "would come back as base64 and cost more "
+                                "than it saves); use \"return\": \"ui\" or "
+                                "\"changes\", or GET /screenshot after")
+        raise ApiError(400, "unknown action "
+                            f"{_clip(_one_line(str(do)), 30)!r}; do must be "
+                            "click, type, key, scroll, move, drag, open, "
+                            "wait or sleep")
+
+    def _actions(self):
+        """Several steps, one round trip, one small answer.
+
+        The answer is 200 even when a step failed, because the batch is
+        the thing that was asked for and each step says how it went.  A
+        failed wait counts as a failed step, so stop_on_error does the
+        obvious thing with "wait for the dialog, then click Yes".
+        """
+        body = self._body_json()
+        actions = body.get("actions")
+        if not isinstance(actions, list) or not actions:
+            raise ApiError(400, "actions must be a non-empty list")
+        if len(actions) > ACTIONS_MAX:
+            raise ApiError(400, f"at most {ACTIONS_MAX} actions in one batch")
+        if not all(isinstance(action, dict) for action in actions):
+            raise ApiError(400, "every action must be an object")
+        wanted = body.get("return", "none")
+        if wanted not in ("ui", "changes", "none"):
+            raise ApiError(400, "return must be 'ui', 'changes' or 'none'")
+        stop_on_error = body.get("stop_on_error", True)
+        if not isinstance(stop_on_error, bool):
+            raise ApiError(400, "stop_on_error must be true or false")
+
+        deadline = time.monotonic() + ACTIONS_MAX_SECONDS
+        results = []
+        for index, action in enumerate(actions):
+            if self.agent.paused:
+                results.append({"i": index, "ok": False, "status": 403,
+                                "error": "the owner has paused "
+                                         "Techseba Bridge"})
+                break
+            if time.monotonic() > deadline:
+                results.append({"i": index, "ok": False, "status": 408,
+                                "error": f"the batch reached its "
+                                         f"{ACTIONS_MAX_SECONDS} second limit"})
+                break
+            try:
+                extra = self._run_action(action, deadline)
+                results.append({"i": index, "ok": True, **extra})
+            except ApiError as error:
+                results.append({"i": index, "ok": False,
+                                "status": error.status,
+                                "error": error.message, **error.extra})
+            except Exception as error:
+                # A backend error while typing is reported by type only:
+                # nothing that was typed may travel back in a message.
+                detail = (type(error).__name__ if action.get("do") == "type"
+                          else f"{type(error).__name__}: {error}")
+                results.append({"i": index, "ok": False, "status": 500,
+                                "error": _clip(detail, 300)})
+            if not results[-1]["ok"] and stop_on_error:
+                break
+
+        answer = {"ok": all(result["ok"] for result in results)
+                  and len(results) == len(actions), "results": results}
+        if wanted == "ui":
+            try:
+                snapshot = self.agent.ui_snapshot(_scope(body.get("scope")))
+                answer["ui"] = ui_text(snapshot)
+                answer["hash"] = snapshot["hash"]
+            except ApiError as error:
+                answer["ui_error"] = error.message
+        elif wanted == "changes":
+            try:
+                answer["changes"] = self.agent.screen_changes()
+            except ApiError as error:
+                answer["changes_error"] = error.message
+        self.agent.audit(
+            "actions", self.peer, actions=len(actions),
+            kinds=[_clip(_one_line(str(a.get("do"))), 20) for a in actions],
+            succeeded=sum(1 for r in results if r["ok"]),
+            typed_characters=sum(r.get("chars", 0) for r in results),
+            returned=wanted)
+        self._json(200, answer)
+
 
     # -- files -------------------------------------------------------------
     def _files(self, query: dict):
@@ -2170,7 +4306,7 @@ def banner_text(agent: Agent, host: str, port: int,
         f"  This PC      : {socket.gethostname()}  "
         f"({agent.backend.name} backend, {agent.backend.session_type} session)",
         f"  Assistant    : {who}",
-        f"  Can do       : {', '.join(agent.backend.capabilities() + ['files'])}",
+        f"  Can do       : {', '.join(agent.info()['capabilities'])}",
         "  Commands     : " + (
             "ON -- the paired client can run shell commands"
             if agent.commands_enabled else "off"),
