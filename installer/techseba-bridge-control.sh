@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
-# Techseba Bridge - start / pair / pause / resume, for the desktop shortcuts.
+# Techseba Bridge - start / pair / pause / resume, from a terminal.
+#
+# The app window (techseba_bridge_app.py) is the ordinary way to do all of
+# this, and the only icon setup leaves.  This script stays for anyone who
+# prefers a terminal, and for old habits; no shortcut points at it.
 #
 # Copied next to the agent by install-ubuntu.sh.  Everything is visible:
 # start and pair run the agent in this terminal window (close it and access
 # ends at once), pause writes the PAUSED file the agent checks, resume
 # removes it.  No service, nothing hidden, no passwords anywhere here.
 #
-# The port comes from the shortcut (--port, written by the installer), else
+# The port comes from --port if given, else
 # the environment, else what the installer recorded - so a PC that had to
-# move off 8765 keeps working from every shortcut.  A port held by some
+# move off 8765 keeps working from here too.  A port held by some
 # other program is said plainly, with its name when we can see it; this
-# script never quietly opens a different port, because the shortcuts and
+# script never quietly opens a different port, because the app icon and
 # the firewall would no longer match.  The installer is the one place that
 # changes ports, and it changes everything together.
 set -u
@@ -199,13 +203,13 @@ ensure_port_ready() {   # $1 ip; 0 ready, 1 cancelled, 2 already running
             if [ "$ACTION" = start ]; then
                 say "Techseba Bridge আগে থেকেই চলছে (port $PORT)।
 
-নতুন করে চালু করার দরকার নেই — খোলা জানালাটাই Bridge।
-নতুন কোড চাইলে আগে ওই জানালাটা বন্ধ করুন, তারপর Pair চালান।"
+নতুন করে চালু করার দরকার নেই। অবস্থা দেখতে Techseba Bridge app খুলুন;
+নতুন কোডও ওখান থেকেই আসে।"
                 return 2
             fi
             message="Techseba Bridge আগে থেকেই চলছে (port $PORT)।
 
-নতুন কোডের জন্য আগে bridge-এর খোলা জানালাটা বন্ধ করুন,
+নতুন কোডের জন্য আগে Techseba Bridge app থেকে Stop করুন,
 তারপর \"আবার চেষ্টা\" চাপুন। একই PC-তে দুটো Bridge একসাথে
 চালানো নিরাপদ নয়।"
         else
@@ -220,7 +224,7 @@ $who
 ওটা নিজে বন্ধ করে \"আবার চেষ্টা\" চাপুন।
 
 অন্য port-এ যেতে চাইলে installer-টা আবার চালান: ওটা ফাঁকা port
-বাছতে দেবে আর shortcut, firewall, সব একসাথে বদলে দেবে।
+বাছতে দেবে আর আইকন, firewall, সব একসাথে বদলে দেবে।
 এখান থেকে চুপিচুপি অন্য port খুললে ওগুলো আর মিলত না।"
         fi
         choice="$(ask_port_choice "$message" "")"
@@ -235,7 +239,7 @@ pause)
     say "Techseba Bridge বন্ধ করা হয়েছে (paused).
 
 $ASSISTANT এখন স্ক্রিন দেখতে, ক্লিক করতে বা ফাইল নিতে পারবে না।
-আবার চালু করতে Resume-এ ডাবল-ক্লিক করুন।"
+আবার চালু করতে Techseba Bridge app খুলুন।"
     exit 0
     ;;
 resume)
@@ -247,10 +251,10 @@ resume)
         OWNER="$(port_owner "$PORT")"
         say "Pause উঠে গেছে, কিন্তু port $PORT অন্য প্রোগ্রাম দখল করে আছে${OWNER:+: $OWNER}।
 
-ওটা বন্ধ করে Start চালান, অথবা অন্য port-এর জন্য installer আবার চালান।"
+ওটা বন্ধ করে আবার চালান, অথবা অন্য port-এর জন্য installer আবার চালান।"
     else
-        say "Pause উঠে গেছে, কিন্তু জানালাটা খোলা নেই।
-Start-এ ডাবল-ক্লিক করুন। / Pause removed; double-click Start."
+        say "Pause উঠে গেছে, কিন্তু Bridge চলছে না।
+Techseba Bridge app খুলে চালু করুন। / Pause removed; open the app to start it."
     fi
     exit 0
     ;;
@@ -272,7 +276,7 @@ if [ -z "$IP" ]; then
     say "Tailscale connected নেই, তাই Bridge চালু করা যাচ্ছে না।
 
 Tailscale চালু করে নিজের অ্যাকাউন্টে লগইন করুন (Connected দেখাবে),
-তারপর আবার Start চাপুন। Bridge কখনোই সরাসরি internet-এ খোলে না।"
+তারপর আবার চেষ্টা করুন। Bridge কখনোই সরাসরি internet-এ খোলে না।"
     exit 1
 fi
 

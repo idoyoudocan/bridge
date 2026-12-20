@@ -45,6 +45,19 @@ Password field values are never read, returned or logged.  These reading
 endpoints are behind the same token and the same PAUSED switch as the
 screenshot: pausing means the owner said stop looking, too.
 
+Since 0.4.0 the owner also has four separate switches -- screen, input,
+files and commands (``allow_screen`` / ``allow_input`` / ``allow_files``
+in ``config.json``, on unless explicitly ``false``; commands keep their
+old off-by-default rule) -- and the desktop app can talk to a running
+agent through two small files in the state directory
+(``control-request.json`` / ``control-result.json``, plus
+``runtime.json`` saying which agent is running).  That is deliberately
+*not* a new network port: the paired client cannot touch the state
+directory through the file endpoints, so only a program already running
+as the owner on the owner's own PC can ask for a pairing code, flip a
+switch, revoke the client or stop the agent.  Pairing codes and tokens
+still never reach the audit log.
+
 Pure Python 3.10+ standard library, zero Python dependencies, one file.
 The Windows backend uses ctypes (GDI for screenshots, SendInput for
 Unicode typing).  The Linux backend calls the ordinary desktop tools if
@@ -86,7 +99,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 NAME = "techseba-bridge"
 DEFAULT_PORT = 8765
 
@@ -141,6 +154,37 @@ WAIT_DEFAULT_POLL = 0.5
 ACTIONS_MAX = 50                # actions in one batch
 ACTIONS_MAX_SECONDS = 180       # ... and the whole batch's wall clock
 SLEEP_MAX_MS = 10_000
+
+# The owner's four switches (0.4.0).  Screen, input and files are what the
+# agent has always done, so they stay on unless config.json says an
+# explicit false -- a config written by an older version, or no config at
+# all, behaves exactly as it always has.  Commands keep the opposite,
+# older rule: off unless the owner said yes (config.json true, or
+# --allow-commands for one run).
+PERMISSION_CONFIG_KEYS = {
+    "screen": "allow_screen",
+    "input": "allow_input",
+    "files": "allow_files",
+    "commands": "allow_commands",
+}
+PERMISSION_LABELS = {
+    "screen": "screen access",
+    "input": "mouse and keyboard input",
+    "files": "file access",
+    "commands": "commands",
+}
+
+# Local control (0.4.0): the desktop app drops control-request.json into
+# the state directory, the agent answers in control-result.json.  Files,
+# not a port -- see the module docstring.  A request is one small object,
+# so anything large is not one; and a request left over from long ago
+# (say, a shutdown asked for before a crash) must not fire the next time
+# the agent starts, so old requests are answered with an error, never run.
+CONTROL_POLL_SECONDS = 0.4
+CONTROL_MAX_BYTES = 64 * 1024
+CONTROL_MAX_AGE_SECONDS = 120
+CONTROL_ACTIONS = ("status", "open_pairing", "close_pairing", "revoke",
+                   "set_permission", "set_settings", "shutdown")
 
 # --------------------------------------------------------------------------
 # Small helpers
@@ -283,6 +327,55 @@ def write_pairing_code_file(path: Path, code: str) -> None:
         except OSError:
             pass
         raise
+
+
+def write_json_atomic(path: Path, payload: dict, private: bool = False) -> None:
+    """Write *payload* as JSON to *path*, atomically.
+
+    Same shape as write_pairing_code_file(): a unique temp file in the same
+    folder, flushed, then ``os.replace`` -- a reader (the desktop app
+    watching for control-result.json, say) sees either the old file or the
+    whole new one, never half of it, and two writers never share a temp
+    name.  ``private`` asks for mode 0600, best-effort: a control result
+    can carry a pairing code, and Windows simply has no POSIX modes to set.
+    """
+    path = Path(path)
+    parent = path.parent if str(path.parent) else Path(".")
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=path.name + ".",
+                                    suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(payload, indent=2, ensure_ascii=False)
+                         + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if private:
+            try:                    # before the rename, so it lands private
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass                # best effort, notably on Windows
+        os.replace(tmp, path)
+        if private:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+class ControlError(Exception):
+    """A local control request that cannot be done; the message is the answer.
+
+    Never fatal: the watcher turns this into ``{"ok": false, ...}`` in
+    control-result.json and keeps the agent running.
+    """
 
 
 # --------------------------------------------------------------------------
@@ -2790,11 +2883,37 @@ class Agent:
         self._lock = threading.Lock()
 
         self.config = self._read_json(self.state_dir / "config.json")
-        # Commands need the owner's explicit yes: in config.json, or the
+        # The owner's four switches.  Screen/input/files: on unless
+        # config.json holds an explicit false, so every install that
+        # predates the switches behaves exactly as it did.  Commands need
+        # the owner's explicit yes: in config.json, or the
         # --allow-commands flag for this one run (which is not persisted).
-        self.commands_enabled = bool(allow_commands or
-                                     self.config.get("allow_commands") is True)
+        # This dict is the live truth; the desktop app's switches change
+        # it (and config.json) through local control, and a switch the
+        # owner flips there wins over the flag this run was started with.
+        self._permissions = {
+            name: self.config.get(key) is not False
+            for name, key in PERMISSION_CONFIG_KEYS.items()
+            if name != "commands"
+        }
+        self._permissions["commands"] = bool(
+            allow_commands or self.config.get("allow_commands") is True)
         self._state = self._read_json(self.state_dir / "state.json")
+
+        # Where this run is listening, set by main() once the bind has
+        # really succeeded (record_runtime); None for an agent that was
+        # only constructed, which status then says plainly.
+        self.host: str | None = None
+        self.port: int | None = None
+        self.started_at: str | None = None
+        # main() puts server.shutdown here.  Without it, a local
+        # "shutdown" request is answered with an error instead of
+        # pretending -- and tests can put a recorder here, safely.
+        self.shutdown_callback = None
+        self._control_lock = threading.RLock()
+        self._control_stop = threading.Event()
+        self._control_thread: threading.Thread | None = None
+        self._control_error_seen: str | None = None
 
         self._perception_lock = threading.Lock()
         self._ui_snapshot: dict | None = None
@@ -2821,6 +2940,49 @@ class Agent:
         tmp.write_text(json.dumps(self._state, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, path)   # atomic: a crash never leaves half a token
 
+    def _update_config(self, changes: dict) -> dict:
+        """Apply *changes* to config.json and to the live config.
+
+        A value of None removes the key.  The file is re-read first, so a
+        key somebody else put there since this run started (the desktop
+        app, the owner in a text editor) is kept, not overwritten from
+        memory; only the named keys move.  A config.json that exists but
+        is not a JSON object is refused rather than replaced -- quietly
+        discarding the owner's file to save one switch would be worse
+        than an error they can read.  The write is atomic, and the live
+        config only changes once the file really holds it.
+        """
+        path = self.state_dir / "config.json"
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            config = {}
+        except (OSError, UnicodeDecodeError) as error:
+            raise ControlError(f"config.json could not be read: {error}")
+        else:
+            try:
+                config = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                raise ControlError(
+                    "config.json is not valid JSON, so it was left exactly "
+                    "as it is; fix or remove that file, then try again")
+            if not isinstance(config, dict):
+                raise ControlError(
+                    "config.json does not hold a JSON object, so it was "
+                    "left exactly as it is; fix or remove that file, then "
+                    "try again")
+        for key, value in changes.items():
+            if value is None:
+                config.pop(key, None)
+            else:
+                config[key] = value
+        try:
+            write_json_atomic(path, config, private=True)
+        except OSError as error:
+            raise ControlError(f"config.json could not be written: {error}")
+        self.config = config
+        return config
+
     @property
     def audit_path(self) -> Path:
         return self.state_dir / "audit.jsonl"
@@ -2832,6 +2994,51 @@ class Agent:
     @property
     def paired(self) -> bool:
         return bool(self._state.get("token_sha256"))
+
+    @property
+    def commands_enabled(self) -> bool:
+        """The commands switch, under the name it has always had."""
+        return self._permissions["commands"]
+
+    @commands_enabled.setter
+    def commands_enabled(self, enabled: bool):
+        self._permissions["commands"] = bool(enabled)
+
+    def permissions(self) -> dict:
+        """{"screen": bool, "input": bool, "files": bool, "commands": bool}"""
+        return {name: bool(self._permissions[name])
+                for name in PERMISSION_CONFIG_KEYS}
+
+    def permission_enabled(self, name: str) -> bool:
+        return bool(self._permissions[name])
+
+    def require_permission(self, *names: str):
+        """403, naming the switch, unless the owner has it on.
+
+        The answer also carries ``"permission": name`` so a client can
+        tell "the owner turned this off" from any other 403 without
+        reading English.  Commands keep their older wording as far as
+        possible -- they are off by default, so "turned off" would
+        often be a small lie.
+
+        Several names are checked in the order given, and the first one
+        that is off is the one named -- so a caller that needs to look
+        and then touch passes ``("screen", "input")`` and, with both
+        off, is told about the screen.
+        """
+        for name in names:
+            if self._permissions[name]:
+                continue
+            if name == "commands":
+                raise ApiError(
+                    403, "commands are off; the owner can enable them in "
+                         'Techseba Bridge, or in config.json '
+                         '("allow_commands": true)',
+                    permission="commands")
+            raise ApiError(
+                403, f"the owner has turned off {PERMISSION_LABELS[name]} "
+                     "in Techseba Bridge",
+                permission=name)
 
     @property
     def assistant_name(self) -> str | None:
@@ -2880,10 +3087,41 @@ class Agent:
     # -- pairing and auth --------------------------------------------------
     def open_pairing(self) -> str:
         code = "".join(secrets.choice(PAIRING_ALPHABET) for _ in range(8))
-        self._pairing_code = f"{code[:4]}-{code[4:]}"
-        self._pairing_expires = time.time() + PAIRING_TTL_SECONDS
-        self._pairing_attempts = 0
-        return self._pairing_code
+        with self._lock:
+            self._pairing_code = f"{code[:4]}-{code[4:]}"
+            self._pairing_expires = time.time() + PAIRING_TTL_SECONDS
+            self._pairing_attempts = 0
+            return self._pairing_code
+
+    def close_pairing(self) -> None:
+        """The code, if there was one, stops working now."""
+        with self._lock:
+            self._pairing_code = None
+            self._pairing_expires = 0.0
+            self._pairing_attempts = 0
+
+    def revoke_client(self) -> bool:
+        """Forget the paired client; True if there was one.
+
+        The token hash leaves state.json, so the old token is refused
+        from the next request on and stays refused after a restart, and
+        any pairing code still open dies with it -- "disconnect" in the
+        app must not leave a live code behind.  The remembered screen
+        snapshot and tile baseline go too: they were the old client's
+        view of the owner's screen.
+        """
+        with self._lock:
+            was_paired = bool(self._state.get("token_sha256"))
+            self._state = {}
+            self._write_state()
+            self._pairing_code = None
+            self._pairing_expires = 0.0
+            self._pairing_attempts = 0
+        with self._perception_lock:
+            self._ui_snapshot = None
+            self._baseline = None
+            self._baseline_generation += 1
+        return was_paired
 
     @property
     def pairing_open(self) -> bool:
@@ -2900,6 +3138,7 @@ class Agent:
         with self._lock:
             if not self.pairing_open:
                 raise ApiError(403, "pairing is not open; ask the owner to "
+                                    "open pairing in Techseba Bridge, or to "
                                     "start the agent with --pair")
             supplied = re.sub(r"[\s-]", "", str(code or "")).upper()
             expected = (self._pairing_code or "").replace("-", "")
@@ -3141,6 +3380,9 @@ class Agent:
         while True:
             if self.paused:
                 raise ApiError(403, "the owner has paused Techseba Bridge")
+            # The screen switch, likewise: turning it off mid-wait stops
+            # the looking at once, not at somebody's timeout.
+            self.require_permission("screen")
             checked_at = time.monotonic()
             found = self._wait_once(condition)
             waited = round((time.monotonic() - started) * 1000)
@@ -3162,23 +3404,42 @@ class Agent:
         # Capabilities are what this machine can really do right now --
         # on Wayland, mouse/keyboard are absent and limitations says why.
         capabilities = list(self.backend.capabilities())
+        # The owner's switches (0.4.0) are part of "really can do": a
+        # capability the owner turned off is not advertised, and the
+        # permissions object beside this list says which switch did it.
+        # With every switch at its default this list is exactly what it
+        # was before the switches existed.
+        if not self._permissions["screen"]:
+            capabilities = [c for c in capabilities if c != "screenshot"]
+        if not self._permissions["input"]:
+            capabilities = [c for c in capabilities
+                            if c not in ("mouse", "keyboard", "open")]
         # The 0.3.0 reading endpoints, only where they are real: no "ui"
         # on a Wayland session without AT-SPI, no "actions" where input
         # itself is unavailable.  /observe is offered wherever there is
         # anything to observe with, because "you need a screenshot" is
         # one of its honest answers.
-        can_read_ui = self.backend.ui_available()
+        ui_available = self.backend.ui_available()
+        can_read_ui = ui_available and self._permissions["screen"]
         if can_read_ui:
             capabilities += ["ui", "text"]
         if can_read_ui or "screenshot" in capabilities:
             capabilities += ["observe", "wait"]
         if "screenshot" in capabilities:
             capabilities.append("screen-changes")
-        if self.backend.input_available:
+        if self.backend.input_available and (self._permissions["input"]
+                                             or self._permissions["screen"]):
+            # A batch with input off can still wait and sleep; with the
+            # screen off it can still click and type.  With both off,
+            # sleep alone is not a capability worth advertising.
             capabilities.append("actions")
-            if can_read_ui:
+            # Clicking an element by name or id looks before it touches,
+            # so it needs both switches: can_read_ui already carries the
+            # screen one.  A click at plain x/y stays input alone.
+            if can_read_ui and self._permissions["input"]:
                 capabilities.append("ui-click")
-        capabilities.append("files")
+        if self._permissions["files"]:
+            capabilities.append("files")
         if self.commands_enabled:
             capabilities.append("command")
         known = width > 0 and height > 0
@@ -3199,6 +3460,8 @@ class Agent:
             "screen_width": width if known else None,
             "screen_height": height if known else None,
             "capabilities": capabilities,
+            # Additive in 0.4.0; commands_enabled stays, as it always was.
+            "permissions": self.permissions(),
             "commands_enabled": self.commands_enabled,
             "paused": self.paused,
             "backend": self.backend.name,
@@ -3207,6 +3470,335 @@ class Agent:
             "limitations": list(self.backend.limitations),
             "client_name": self._state.get("client_name"),
         }
+
+    # -- local control: the desktop app, through the state directory -------
+    # The app atomically writes state_dir/control-request.json
+    # ({"id": str, "action": str, "args": {...}}); a watcher thread here
+    # claims it, does the one thing it asks, and atomically writes
+    # state_dir/control-result.json ({"id", "ok", "error", "data"}),
+    # 0600 where the system supports it, because a result can carry a
+    # pairing code.  No new port, no new listener: the file endpoints
+    # refuse the state directory, so the paired client cannot reach any
+    # of this -- only a program already running as the owner can.
+    # process_control_request() is the whole of it without the thread,
+    # which is how the tests drive it.
+
+    def control_status(self) -> dict:
+        """What the desktop app shows.  No token, no code, ever."""
+        return {
+            "version": VERSION,
+            "pid": os.getpid(),
+            "host": self.host,
+            "port": self.port,
+            "paired": self.paired,
+            "client_name": self._state.get("client_name"),
+            "paired_at": self._state.get("paired_at"),
+            "pairing_open": self.pairing_open,
+            "pairing_expires_at": (self._pairing_expires
+                                   if self.pairing_open else None),
+            "paused": self.paused,
+            "permissions": self.permissions(),
+            "commands_enabled": self.commands_enabled,
+            "started_at": self.started_at,
+            # So the app's settings form starts from the truth.
+            "assistant_name": self.assistant_name,
+            "device_name": (clean_display_name(self.config.get("device_name"))
+                            or socket.gethostname()),
+        }
+
+    def record_runtime(self, host: str, port: int,
+                       started_at: str | None = None) -> dict:
+        """Note where this run listens, and say so in runtime.json.
+
+        main() calls this only after the bind has really succeeded, so
+        the file means "an agent is listening there", never "an agent
+        hoped to".  The desktop app finds the running agent by it.
+        """
+        self.host = host
+        self.port = int(port)
+        self.started_at = started_at or now_iso()
+        payload = {"pid": os.getpid(), "host": self.host, "port": self.port,
+                   "version": VERSION, "started_at": self.started_at}
+        write_json_atomic(self.state_dir / "runtime.json", payload,
+                          private=True)
+        return payload
+
+    def clear_runtime_file(self) -> bool:
+        """Remove runtime.json on a clean stop -- only if it is ours.
+
+        If another agent has since written its own pid there, that file
+        is that agent's to remove, not ours.
+        """
+        path = self.state_dir / "runtime.json"
+        if self._read_json(path).get("pid") != os.getpid():
+            return False
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            return False
+        return True
+
+    def set_permission(self, name: object, enabled: object) -> dict:
+        """Flip one switch: config.json first, then this run, at once.
+
+        Persisting first means a switch that could not be saved is an
+        error, not a quiet difference between this run and the next.
+        The live dict is what the endpoints check, so the owner's switch
+        wins over however this run was started -- --allow-commands
+        included.
+        """
+        if name not in PERMISSION_CONFIG_KEYS:
+            raise ControlError(
+                "name must be one of "
+                + ", ".join(PERMISSION_CONFIG_KEYS)
+                + f", not {_clip(_one_line(str(name)), 40)!r}")
+        if not isinstance(enabled, bool):
+            raise ControlError("enabled must be true or false")
+        with self._control_lock:
+            self._update_config({PERMISSION_CONFIG_KEYS[name]: enabled})
+            self._permissions[name] = enabled
+            return self.permissions()
+
+    def update_settings(self, args: dict) -> dict:
+        """assistant_name / device_name, live and in config.json.
+
+        An empty string or null clears the name: no assistant name means
+        "your AI assistant" again, no device name means the hostname.
+        Names go through clean_display_name(), exactly as config names
+        always have, so nothing unprintable or endless reaches a screen.
+        """
+        unknown = sorted(set(args) - {"assistant_name", "device_name"})
+        if unknown:
+            raise ControlError(
+                "set_settings knows assistant_name and device_name, not "
+                + ", ".join(_clip(_one_line(key), 40) for key in unknown))
+        changes = {}
+        for field in ("assistant_name", "device_name"):
+            if field not in args:
+                continue
+            value = args[field]
+            if value is None or (isinstance(value, str) and not value.strip()):
+                changes[field] = None           # cleared, back to default
+                continue
+            if not isinstance(value, str):
+                raise ControlError(f"{field} must be a string or null")
+            cleaned = clean_display_name(value)
+            if cleaned is None:
+                raise ControlError(f"{field} must contain visible characters")
+            changes[field] = cleaned
+        if not changes:
+            raise ControlError("give assistant_name and/or device_name")
+        with self._control_lock:
+            self._update_config(changes)
+        return {"assistant_name": self.assistant_name,
+                "device_name": (clean_display_name(
+                                    self.config.get("device_name"))
+                                or socket.gethostname())}
+
+    def _control_action(self, action: str, args: dict):
+        """(data, after) -- *after* runs only once the result is written.
+
+        That is for shutdown: the app must be able to read "yes, stopping"
+        from control-result.json, so the server is stopped after the
+        answer exists, never before.  Every action but a successful
+        status is audited as peer "local" (status is the app looking,
+        perhaps every second, like /info -- the log is for what was done,
+        and failures are logged either way).  Codes, tokens and typed
+        names never go in the log.
+        """
+        if action == "status":
+            return self.control_status(), None
+        if action == "open_pairing":
+            code = self.open_pairing()
+            self.audit("control.open_pairing", "local")
+            return {"code": code,
+                    "pairing_expires_at": self._pairing_expires}, None
+        if action == "close_pairing":
+            self.close_pairing()
+            self.audit("control.close_pairing", "local")
+            return {"pairing_open": False}, None
+        if action == "revoke":
+            was_paired = self.revoke_client()
+            self.audit("control.revoke", "local", was_paired=was_paired)
+            return {"paired": False, "pairing_open": False,
+                    "was_paired": was_paired}, None
+        if action == "set_permission":
+            permissions = self.set_permission(args.get("name"),
+                                              args.get("enabled"))
+            self.audit("control.set_permission", "local",
+                       permission=args.get("name"),
+                       enabled=args.get("enabled"))
+            return {"permissions": permissions,
+                    "commands_enabled": self.commands_enabled}, None
+        if action == "set_settings":
+            settings = self.update_settings(args)
+            self.audit("control.set_settings", "local",
+                       fields=sorted(args))
+            return settings, None
+        if action == "shutdown":
+            if self.shutdown_callback is None:
+                raise ControlError(
+                    "this agent was not started in a way that can be "
+                    "stopped from the app; close its window instead")
+            self.audit("control.shutdown", "local")
+            return {"shutting_down": True}, self.shutdown_callback
+        raise ControlError(
+            f"unknown action {_clip(_one_line(action), 40)!r}; action must "
+            "be one of " + ", ".join(CONTROL_ACTIONS))
+
+    @staticmethod
+    def _control_result(request_id, ok: bool, error, data=None) -> dict:
+        return {"id": request_id, "ok": ok, "error": error,
+                "data": data if data is not None else {}}
+
+    def _audit_control_error(self, action: object, message: str):
+        try:
+            self.audit("control", "local", outcome=f"error: {message}",
+                       control_action=(_clip(_one_line(action), 40)
+                                       if isinstance(action, str) else None))
+        except Exception:
+            pass        # a log that cannot be written must not kill the agent
+
+    def _handle_control(self, request: object):
+        """One request object -> (result, after).  Never raises."""
+        request_id = None
+        action = None
+        try:
+            if not isinstance(request, dict):
+                raise ControlError("the control request must be a JSON "
+                                   "object")
+            raw_id = request.get("id")
+            if not isinstance(raw_id, str) or not 1 <= len(raw_id) <= 200:
+                raise ControlError("the control request needs an id: a "
+                                   "string of 1 to 200 characters")
+            request_id = raw_id
+            action = request.get("action")
+            if not isinstance(action, str) or not action:
+                raise ControlError("the control request needs an action")
+            args = request.get("args", {})
+            if args is None:
+                args = {}
+            if not isinstance(args, dict):
+                raise ControlError("args must be an object")
+            with self._control_lock:
+                data, after = self._control_action(action, args)
+            return self._control_result(request_id, True, None, data), after
+        except ControlError as error:
+            message = str(error)
+        except Exception as error:      # the agent does not die for a file
+            message = f"{type(error).__name__}: {error}"
+        self._audit_control_error(action, message)
+        return self._control_result(request_id, False, message), None
+
+    def handle_control(self, request: object) -> dict:
+        """Do one control request object and return its result object.
+
+        The file watcher is process_control_request(); this is the same
+        work without files, for tests and for anything embedding the
+        agent.  A shutdown's callback runs here, the result already built.
+        """
+        result, after = self._handle_control(request)
+        if after is not None:
+            after()
+        return result
+
+    def _read_control_request(self, claimed: Path):
+        """A claimed request file -> (result, after).  Never raises."""
+        try:
+            stat = claimed.stat()
+            if stat.st_size > CONTROL_MAX_BYTES:
+                message = (f"the control request is larger than "
+                           f"{CONTROL_MAX_BYTES} bytes, so it was not read")
+                self._audit_control_error(None, message)
+                return self._control_result(None, False, message), None
+            raw = claimed.read_bytes()
+        except OSError as error:
+            message = f"the control request could not be read: {error}"
+            self._audit_control_error(None, message)
+            return self._control_result(None, False, message), None
+        try:
+            request = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            message = "the control request is not valid JSON"
+            self._audit_control_error(None, message)
+            return self._control_result(None, False, message), None
+        age = time.time() - stat.st_mtime
+        if abs(age) > CONTROL_MAX_AGE_SECONDS:
+            # Left over from an earlier run, or a clock that jumped: an
+            # old shutdown or revoke must never fire now.  The id still
+            # goes back, where there is a usable one, so the app can tell
+            # which request this answers and simply ask again.
+            request_id = request.get("id") if isinstance(request, dict) else None
+            if not isinstance(request_id, str) \
+                    or not 1 <= len(request_id) <= 200:
+                request_id = None
+            message = ("the control request is too old to run safely "
+                       f"({int(age)} seconds); ask again")
+            self._audit_control_error(
+                request.get("action") if isinstance(request, dict) else None,
+                message)
+            return self._control_result(request_id, False, message), None
+        return self._handle_control(request)
+
+    def process_control_request(self) -> bool:
+        """Do control-request.json if there is one; True if there was.
+
+        The request is claimed by renaming it first, so a new request the
+        app writes while this one is being done is never the file that
+        gets deleted.  The result is written atomically, 0600 where the
+        system supports it, and only then does a shutdown stop anything.
+        """
+        path = self.state_dir / "control-request.json"
+        claimed = self.state_dir / (
+            f"control-request.json.{os.getpid()}."
+            f"{secrets.token_hex(4)}.processing")
+        try:
+            os.replace(path, claimed)
+        except FileNotFoundError:
+            return False
+        try:
+            result, after = self._read_control_request(claimed)
+        finally:
+            claimed.unlink(missing_ok=True)
+        write_json_atomic(self.state_dir / "control-result.json", result,
+                          private=True)
+        if after is not None:
+            after()
+        return True
+
+    def start_control_watcher(self,
+                              poll: float = CONTROL_POLL_SECONDS) -> threading.Thread:
+        """Watch for the desktop app's requests, in a daemon thread."""
+        if self._control_thread is not None and self._control_thread.is_alive():
+            return self._control_thread
+        self._control_stop.clear()
+
+        def watch():
+            while not self._control_stop.is_set():
+                try:
+                    self.process_control_request()
+                except Exception as error:
+                    # A result that could not be written, a folder that
+                    # vanished: say it once, keep the agent serving, and
+                    # keep watching -- the next request may well work.
+                    seen = f"{type(error).__name__}: {error}"
+                    if seen != self._control_error_seen:
+                        self._control_error_seen = seen
+                        self.say(f"local control: {seen}")
+                else:
+                    self._control_error_seen = None
+                self._control_stop.wait(poll)
+
+        self._control_thread = threading.Thread(
+            target=watch, daemon=True, name="techseba-bridge-control")
+        self._control_thread.start()
+        return self._control_thread
+
+    def stop_control_watcher(self) -> None:
+        self._control_stop.set()
+        thread = self._control_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2)
 
     # -- file-endpoint guard ------------------------------------------------
     def safe_path(self, raw: str | None, default_home: bool = False) -> Path:
@@ -3256,6 +3848,47 @@ UNLOGGED_ACTIONS = {"health", "info", "log"}
 # a poor thing to leave in a log file for ever.
 QUIET_ERROR_ACTIONS = {"ui", "ui.click", "text", "observe", "wait",
                        "actions", "screen.changes"}
+
+# Which of the owner's switches each endpoint answers to (0.4.0).
+# /actions is deliberately absent: a batch is checked step by step
+# (ACTION_PERMISSIONS below), so input being off does not stop a wait,
+# and sleep always works.  /health, /info, /pair and /log answer to no
+# switch -- a client must always be able to be told, plainly, what the
+# owner has turned off.  /ui/click answers to two switches, screen
+# first: finding an element by name reads the owner's screen -- and
+# even an id hands back that element's name and place from the stored
+# snapshot -- so input alone must not become a way to look with the
+# screen switched off.  Only the click itself is input, and a click at
+# plain x/y (/mouse/click, or a batch step without id/name) looks at
+# nothing, so input alone is enough there.
+ENDPOINT_PERMISSIONS = {
+    ("GET", "/screenshot"): ("screen",),
+    ("GET", "/ui"): ("screen",),
+    ("GET", "/text"): ("screen",),
+    ("GET", "/screen/changes"): ("screen",),
+    ("GET", "/observe"): ("screen",),
+    ("POST", "/wait"): ("screen",),
+    ("POST", "/mouse/move"): ("input",),
+    ("POST", "/mouse/click"): ("input",),
+    ("POST", "/mouse/scroll"): ("input",),
+    ("POST", "/mouse/drag"): ("input",),
+    ("POST", "/keyboard/type"): ("input",),
+    ("POST", "/keyboard/key"): ("input",),
+    ("POST", "/open"): ("input",),
+    ("POST", "/ui/click"): ("screen", "input"),
+    ("GET", "/files"): ("files",),
+    ("GET", "/files/download"): ("files",),
+    ("POST", "/files/upload"): ("files",),
+    ("POST", "/command"): ("commands",),
+}
+# One batch step, one switch -- except a click with an id or a name,
+# which _run_action() checks against screen as well, as /ui/click is.
+# sleep is absent on purpose (always), and command/screenshot keep
+# their own older refusals in _run_action().
+ACTION_PERMISSIONS = {
+    "click": "input", "type": "input", "key": "input", "scroll": "input",
+    "move": "input", "drag": "input", "open": "input", "wait": "screen",
+}
 
 
 def _int_field(body: dict, name: str, default=None,
@@ -3565,6 +4198,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
         handler = routes.get((method, path))
         if handler is None:
             raise ApiError(404, f"no such endpoint: {method} {path}")
+        # After auth and after the route is known to exist, so an unpaired
+        # caller learns nothing and a typo is still a 404.  The body has
+        # not been read yet; the connection closes with the answer, as
+        # it does for PAUSED.
+        permissions = ENDPOINT_PERMISSIONS.get((method, path))
+        if permissions is not None:
+            agent.require_permission(*permissions)
         handler()
 
     # -- screen and input --------------------------------------------------
@@ -3852,11 +4492,25 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def _run_action(self, action: dict, deadline: float) -> dict:
         do = action.get("do")
         backend = self.agent.backend
+        # The owner's switch for this step, checked as the step is reached
+        # -- a switch flipped mid-batch stops the steps it covers, and
+        # only those: sleep always runs, and an unknown step keeps its
+        # own 400 below.  A click with an id or a name has to find its
+        # element first, so it needs the screen as well as the input,
+        # screen first, exactly as /ui/click does; a click at plain x/y
+        # looks at nothing and stays input alone.
+        element_click = do == "click" and (action.get("id") is not None
+                                            or action.get("name") is not None)
+        permission = ACTION_PERMISSIONS.get(do) if isinstance(do, str) else None
+        if element_click:
+            self.agent.require_permission("screen", "input")
+        elif permission is not None:
+            self.agent.require_permission(permission)
         if do == "click":
             button = _button(action)
             count = _int_field(action, "count", default=1, minimum=1,
                                maximum=3)
-            if action.get("id") is not None or action.get("name") is not None:
+            if element_click:
                 _, element = self.agent.resolve_element(action)
                 return {"clicked": self.agent.click_element(element, button,
                                                             count)}
@@ -3992,8 +4646,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         answer = {"ok": all(result["ok"] for result in results)
                   and len(results) == len(actions), "results": results}
+        # Looking afterwards is screen access.  With that switch off the
+        # batch still stands -- the steps that ran, ran -- and the look
+        # is refused in ui_error/changes_error, exactly as a backend that
+        # cannot read elements already was.
         if wanted == "ui":
             try:
+                self.agent.require_permission("screen")
                 snapshot = self.agent.ui_snapshot(_scope(body.get("scope")))
                 answer["ui"] = ui_text(snapshot)
                 answer["hash"] = snapshot["hash"]
@@ -4001,6 +4660,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 answer["ui_error"] = error.message
         elif wanted == "changes":
             try:
+                self.agent.require_permission("screen")
                 answer["changes"] = self.agent.screen_changes()
             except ApiError as error:
                 answer["changes_error"] = error.message
@@ -4110,9 +4770,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     # -- command and log ---------------------------------------------------
     def _command(self):
-        if not self.agent.commands_enabled:
-            raise ApiError(403, "commands are off; the owner can enable them "
-                                'in config.json ("allow_commands": true)')
+        # Checked in _dispatch too; kept here so this door has its own lock.
+        self.agent.require_permission("commands")
         body = self._body_json()
         command = body.get("command")
         if not isinstance(command, str) or not command.strip():
@@ -4338,6 +4997,11 @@ def banner_text(agent: Agent, host: str, port: int,
             if agent.commands_enabled else "off"),
         f"  Audit log    : {agent.audit_path}",
     ]
+    turned_off = [name for name in ("screen", "input", "files")
+                  if not agent.permission_enabled(name)]
+    if turned_off:
+        out.append(f"  Turned off   : {', '.join(turned_off)} "
+                   "(your switches in Techseba Bridge)")
     if agent.paused:
         out.append("  PAUSED       : a PAUSED file is present, so actions "
                    "are refused.")
@@ -4445,6 +5109,15 @@ def build_parser() -> argparse.ArgumentParser:
                              "Bengali conjuncts). Default: English with "
                              "the important lines in Bengali too. The audit "
                              "log file and the API are unaffected")
+    parser.add_argument("--quiet-banner", action="store_true",
+                        help="for the desktop app, which starts the agent "
+                             "without a terminal and keeps its output in a "
+                             "log file: no banner (so no pairing code in "
+                             "that log -- the app asks for codes through "
+                             "the state directory), just one line saying "
+                             "where the agent listens. Action lines and "
+                             "the audit log are unchanged. Default: the "
+                             "full banner, as always")
     parser.add_argument("--version", action="version",
                         version=f"techseba-bridge-agent {VERSION}")
     return parser
@@ -4519,6 +5192,21 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return EXIT_BIND_FAILED
 
+    # Listening, really: runtime.json may say so now, and local control
+    # may stop this server -- through the callback, after its answer is
+    # written.  A runtime file that cannot be written is said out loud
+    # but does not stop a console run that needs no app to find it.
+    agent.shutdown_callback = server.shutdown
+    try:
+        agent.record_runtime(host, server.server_address[1])
+    except OSError as error:
+        agent.host, agent.port = host, server.server_address[1]
+        agent.started_at = agent.started_at or now_iso()
+        print(console_text(
+            f"Please note: runtime.json could not be written ({error}), "
+            "so the desktop app may not find this agent. The agent itself "
+            "is listening.", args.plain_console), file=sys.stderr)
+
     pairing_code = None
     if args.pair or not agent.paired:
         pairing_code = agent.open_pairing()
@@ -4531,6 +5219,7 @@ def main(argv: list[str] | None = None) -> int:
             # Stop and free the port so a retry is clean, instead of
             # running on in a half-set-up state.  The code itself is never
             # printed in this error.
+            agent.clear_runtime_file()      # not running; do not claim to be
             server.server_close()
             message = (
                 "TECHSEBA BRIDGE HAS NOT STARTED.\n"
@@ -4546,7 +5235,17 @@ def main(argv: list[str] | None = None) -> int:
                                args.plain_console), file=sys.stderr)
             return EXIT_CODE_FILE_FAILED
 
-    print_banner(agent, host, server.server_address[1], pairing_code)
+    # The desktop app's requests, from here on.  Started after setup, so
+    # a request can never race the pairing code or the code file; one
+    # already waiting in the state directory is picked up at once.
+    agent.start_control_watcher()
+    if args.quiet_banner:
+        # No banner and, above all, no pairing code: this output is a log
+        # file.  The app gets codes through local control instead.
+        print(f"Techseba Bridge {VERSION} listening on "
+              f"http://{host}:{server.server_address[1]}", flush=True)
+    else:
+        print_banner(agent, host, server.server_address[1], pairing_code)
     agent.audit("agent.start", "local", host=host, port=server.server_address[1],
                 commands_enabled=agent.commands_enabled,
                 backend=agent.backend.name)
@@ -4555,7 +5254,12 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nStopping. Access to this PC has ended."
               + ("" if args.plain_console else " / বন্ধ হলো।"))
+    else:                       # stopped from the desktop app
+        print("Stopping. Access to this PC has ended."
+              + ("" if args.plain_console else " / বন্ধ হলো।"), flush=True)
     finally:
+        agent.stop_control_watcher()
+        agent.clear_runtime_file()          # ours only; see the method
         agent.audit("agent.stop", "local")
         server.server_close()
     return 0

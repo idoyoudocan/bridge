@@ -16,6 +16,88 @@ forwarder — কিছুই হাতে সাজাতে হবে না�
 
 ---
 
+## একটা জানালা, একটা আইকন / One window, one icon (0.4.0)
+
+Ordinary people are afraid of terminals, and nobody should need one to
+control their own PC. So since **0.4.0** the bridge is a proper windowed
+app, and setup leaves **one icon** — "Techseba Bridge", on the desktop
+and in the Start menu / app list. The four old terminal shortcuts
+(Start / Pair / Pause / Resume) are not made any more, and an earlier
+install's are removed by name. Everyday use never opens a terminal.
+Bengali first, English one click away, and the choice is remembered.
+
+What the owner actually sees — four pages:
+
+- **অবস্থা / Status.** Running, paused or off, in words and colour, and
+  what that means; the address (IP:port) with Copy; who is paired and
+  since when; the last thing that happened; the version. Buttons for
+  **Start, Stop, Pause, Resume**, a **new pairing code** (big, with a
+  live countdown, a Copy button for address + code, and a button to
+  close the code early), and **cancelling the pairing** altogether.
+  "Running" is only ever said after the agent really answered
+  `/health` — a start that cannot be proved is reported as not proved,
+  with the agent's own reason, never a cheerful guess.
+- **অনুমতি / Permissions.** Four separate switches — **see the screen,
+  mouse and keyboard, files, run commands**. Commands are off by
+  default and ask for confirmation before they go on; the other three
+  are on unless the owner turned them off. A switch flipped while the
+  bridge runs takes effect at once (the assistant gets a plain 403
+  naming the switch); flipped while it is off, the window says it
+  applies at the next start. Clicking an element by name needs screen
+  *and* input, because finding it reads the screen — input alone must
+  not become a way to look.
+- **লগ / Log.** Everything the assistant did on this PC, in plain
+  human words ("স্ক্রিনের ছবি নেওয়া হয়েছে"), newest first. Typed text,
+  tokens and codes were never in the log, and still are not.
+- **সেটিংস / Settings.** Start-at-login switch, this PC's name, the
+  assistant's name (optional, as always), বাংলা/English, an **update
+  check that only looks** — it reads one version number from GitHub
+  and tells you; it never downloads or installs anything — and an
+  **Uninstall** button.
+
+Closing the window while the bridge runs **always asks first**: keep it
+running in the background, stop the bridge too, or cancel. Nothing
+keeps running because a window was closed by accident, and nothing
+stops by accident either.
+
+Two honest limits of this design. **There is no tray / menu-bar icon.**
+If you choose "keep it running", no little icon sits there reminding
+you — you reopen the one app icon to see the state and stop it. And an
+agent started from the app has **no black console window** any more:
+the visibility is this window and its log, which is the trade the
+owner asked for, said plainly rather than hidden. (Started by hand
+from a terminal, the agent still prints its old banner and console;
+the app starts it with `--quiet-banner`, so no pairing code ever lands
+in a log file.) Setup and uninstall still show their own progress
+window — the moments when you should see every line of what is being
+done to your PC.
+
+Under the hood, boring on purpose: the window and the agent talk
+through two small files in the state folder
+(`control-request.json` / `control-result.json`, plus `runtime.json`
+saying which agent is listening). **No new network port.** The paired
+assistant cannot reach the state folder through the file endpoints, so
+only a program already running as you, on your own PC, can ask for a
+code, flip a switch, revoke, or stop the agent. Windows gets a
+Tkinter window, opened with `pythonw.exe` so no console sits behind it
+(if that Python has no `pythonw.exe`, setup says so in its last
+window). Ubuntu gets **GTK3**, because Tk 8.6 there has no
+complex-text shaping and Bengali falls apart in it ("করো" draws
+broken, conjuncts break) — GTK/Pango shapes it properly; the Tk window
+stays as a fallback, with an honest note, if PyGObject is missing.
+One controller, one set of words, two windows.
+
+বাংলায় সহজ করে: এখন এটা একটা আসল জানালা-অ্যাপ। একটাই আইকন, ভেতরে
+চারটা পাতা — অবস্থা (চালু/বন্ধ/Pause, নতুন কোড সময় গোনাসহ, জোড়া
+বাতিল), অনুমতি (স্ক্রিন, মাউস-কিবোর্ড, ফাইল, command — চারটা আলাদা
+সুইচ), লগ (মানুষের ভাষায়, কী কী হয়েছে), আর সেটিংস (লগইনে চালু, নাম,
+ভাষা, আপডেট আছে কিনা দেখা, সরিয়ে ফেলা)। রোজকার কাজে Terminal লাগে না।
+জানালা বন্ধ করতে গেলে জিজ্ঞেস করবে — পেছনে চলতে থাকবে, নাকি Bridge-ও
+বন্ধ হবে। সৎ কথা: tray-তে ছোট আইকন নেই, তাই পেছনে চালু রাখলে মনে
+করানোর কেউ থাকে না; ওই একটা আইকন আবার খুললেই অবস্থা দেখা যাবে।
+
+---
+
 ## নিরাপত্তা আগে / Security first
 
 - **Never on the public internet.** The agent listens only on your Tailscale
@@ -24,11 +106,19 @@ forwarder — কিছুই হাতে সাজাতে হবে না�
 - **Pairing, then a token.** A one-time code (10 minutes, 5 attempts), then a
   256-bit token. The PC stores only its hash. Pair again and the old client
   is revoked.
-- **Visible, always.** A console window stays open and shows every action.
-  Close it and access ends. No hidden service, no antivirus evasion.
-- **You can stop it any time.** Pause shortcut, uninstaller, auto-start only
-  if you said yes (a visible shortcut you can delete).
-- **Commands are a separate permission**, off by default.
+- **Visible, in a window.** Since 0.4.0 that is the app window above —
+  state, who is paired, and every action in its log — not a console.
+  No service, no hidden persistence, no antivirus evasion; and no tray
+  icon either, so "keep it running in the background" is a choice the
+  window makes you say out loud, and reopening the icon is how you
+  check on it.
+- **You can stop it any time.** Pause or Stop in the app, cancel the
+  pairing, uninstall from the same window. Auto-start only if you said
+  yes, and then the window itself opens at login, in plain sight —
+  never a silent agent. The switch in Settings removes it.
+- **Four separate permissions** (screen, input, files, commands),
+  enforced by the agent on every endpoint, not just drawn in the
+  window. Commands are off by default.
 - **Audit log on your PC.** Every action is logged; typed text never is
   (only a character count), tokens and codes never are.
 - **No PC password, ever.** The form has no password box: the bridge runs
@@ -65,19 +155,27 @@ called (like Ido), and blank stays "your AI assistant" on every PC.
 5. The final window shows your **Address (IP:port)** and a pairing code,
    with a Copy button — only once the bridge is proven running. If another
    program holds the usual port, setup says who and offers a free one.
-   Send the copied text to your assistant.
+   Send the copied text to your assistant, close that window, and the
+   **Techseba Bridge app opens** — everything from then on is in there.
 
-Tailscale, Python, firewall rule (tailnet only), shortcuts — all automatic.
+Tailscale, Python, firewall rule (tailnet only), and the one icon — all
+automatic. Python is no longer optional on Windows, because the window
+is Python; a Python without Tkinter is said plainly, with the
+python.org fix, never installed around.
 
 ### Ubuntu
 1. Double-click `installer/Techseba-Bridge-Setup.desktop`, or run
    `bash installer/install-ubuntu.sh`.
 2. Same one form, same four boxes, no password. Sudo is asked for only if
    a package or Tailscale really needs it, by sudo itself in the terminal.
-   The Tailscale login link opens in your browser.
+   The window's own packages come with the rest (`python3-gi` and
+   `gir1.2-gtk-3.0` for GTK, `python3-tk` for the fallback and the setup
+   form), and if GTK still is not there afterwards, setup stops and says
+   so instead of leaving a half setup with broken Bengali. The Tailscale
+   login link opens in your browser.
 3. **Address (IP:port)** + pairing code at the end, with Copy — a taken
-   port is caught the same way, and every shortcut and rule carries the
-   port that was actually chosen.
+   port is caught the same way, and the icon, the firewall rule and the
+   config all carry the port that was actually chosen. Then the app opens.
 
 **Wayland, honestly:** Wayland deliberately blocks other apps from clicking
 and typing. On Wayland you get screen/files/open, not input — we won't install
@@ -173,14 +271,20 @@ not every pixel.
 
 ## কী আছে, কী নেই / What it is and isn't
 
-Is: the screen as short text (observe / ui / text), clicking by name,
-waiting on the PC, batched actions, on-demand PNG screenshots (preview,
-region or full), mouse, keyboard (Unicode), files, optional commands,
-Windows + Ubuntu X11, zero Python dependencies.
+Is: a windowed app for the owner (status, four permissions, plain-words
+log, settings) with one icon and no terminal in everyday use; the screen
+as short text (observe / ui / text), clicking by name, waiting on the PC,
+batched actions, on-demand PNG screenshots (preview, region or full),
+mouse, keyboard (Unicode), files, optional commands, Windows + Ubuntu
+X11, and no pip dependencies at all — the Ubuntu window uses the
+system's GTK packages, which the installer installs and names.
 
-Isn't: smooth video, sound, OCR, lock-screen access (the agent runs in your
-own signed-in session, on purpose), or a cloud service. PC off or asleep =
-no access. There is no relay server of ours, deliberately.
+Isn't: a tray icon (above), an auto-updater (the update check only
+looks; taking a new version is download + installer again, by your
+decision — SETUP.md says exactly what that keeps and what it asks
+again), smooth video, sound, OCR, lock-screen access (the agent runs in
+your own signed-in session, on purpose), or a cloud service. PC off or
+asleep = no access. There is no relay server of ours, deliberately.
 
 ## অবস্থা / Status
 
@@ -205,10 +309,21 @@ fallback answered instead and said so. **0.3.1** runs the script from a
 temporary .ps1 with `-File`, so the whole script is parsed as one
 script and real errors surface; **that fix still needs its first run on
 the real PC to be proven**, and how complete a real tree is, app by
-app, only a real desktop can say. **The Ubuntu side has not run
-on a real machine at all yet**, installer included. A full clean
-second-PC test is still owed too. See `docs/DESIGN.md`,
-`docs/PROTOCOL.md` and `docs/AI-GUIDE.md`.
+app, only a real desktop can say. The Ubuntu agent has since run for
+real too — the owner's own Ubuntu PC, 2026-12-20, driven through the
+bridge. A full clean second-PC test is still owed.
+
+**0.4.0 is the window** described at the top: the app on both systems,
+the four permission switches enforced in the agent, local control
+through the state folder instead of a new port, one icon, and the old
+terminal shortcuts gone. Honestly: the logic, the control channel, the
+permissions and both windows' behaviour are covered by the test suite
+(fake/mock backends, no display needed), and **the 0.4.0 window has
+not yet been tested on a real Windows PC**. Windows is where Tkinter,
+`pythonw.exe`, shortcut-making and the installer's own windows can
+still surprise us — the first real setup taught us that the hard way —
+so treat that first run as a test, and expect the fixes it teaches.
+See `docs/DESIGN.md`, `docs/PROTOCOL.md` and `docs/AI-GUIDE.md`.
 
 ## License
 

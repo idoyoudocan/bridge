@@ -86,6 +86,16 @@ This is somebody's own computer, with a visible window and an audit log.
 Cheap is not sneaky: say what you are doing, do not batch anything
 destructive behind a `wait`, stop when the owner pauses the bridge
 (pause blocks reading the screen too, on purpose — that 403 is the
-owner talking, not an error to route around), and
-never repeat an action whose answer you did not see — look first
+owner talking, not an error to route around), and the same goes for a
+permission 403: since 0.4.0 the owner has four switches in the app
+(screen, input, files, commands), and a refusal names the one that is
+off in a `permission` field — `{"error": "the owner has turned off
+screen access…", "permission": "screen"}`. Clicking an element by name
+or id needs screen *and* input, so with the screen off there is no
+click-by-name and no honest way around it; `/info` reports
+`permissions` up front, so look there first instead of discovering it
+by failing. Tell the owner which switch is off, in their words, and
+stop — never hunt for another endpoint that does the same thing, and
+never ask them to turn commands on just to get around a screen or file
+switch. And never repeat an action whose answer you did not see — look first
 (cheaply, now you know how).

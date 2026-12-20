@@ -1,8 +1,13 @@
 ﻿<#
 .SYNOPSIS
-    Techseba Bridge - Start / Pair / Pause / Resume, for the desktop shortcuts.
+    Techseba Bridge - Start / Pair / Pause / Resume, from a terminal.
 
 .DESCRIPTION
+    The app window (techseba_bridge_app.py) is the ordinary way to do all
+    of this, and the only shortcut setup leaves.  This script stays for
+    anyone who prefers a terminal, and for old habits; no shortcut points
+    at it.
+
     Copied next to the agent by the installer.  Everything here is visible:
     Start and Pair run the agent in this window (close it and access ends at
     once), Pause writes the PAUSED file the agent checks, Resume removes it.
@@ -16,7 +21,7 @@
       {"name":"techseba-bridge"} counts as us; anybody else is named (process
       and PID when Windows will say) in a clear Bengali window.  This script
       never closes or kills somebody else's program, and it never quietly
-      moves to another port either: the shortcuts and the firewall rule name
+      moves to another port either: the app shortcut and the firewall rule name
       one port, so changing it belongs to the installer, which updates all
       of them together.
     * The pairing code is never scraped off the console.  When the installer
@@ -275,7 +280,7 @@ if ($Action -eq 'Pause') {
     Set-Content -Path $PausedFile -Value 'Paused by the owner. Delete this file, or use Resume, to allow access again.' -Encoding UTF8
     Show-BridgeWindow 'বন্ধ করা হয়েছে' `
         ("$(Get-AssistantLabel) এখন স্ক্রিন দেখতে, ক্লিক করতে, লিখতে বা ফাইল খুলতে পারবে না।`n`n" +
-         "আবার চালু করতে Desktop-এর 'Techseba Bridge - Resume'-এ ডাবল-ক্লিক করুন।`n`n" +
+         "আবার চালু করতে Techseba Bridge app খুলুন।`n`n" +
          'Techseba Bridge is paused. Your AI assistant cannot see or touch anything now.')
     exit 0
 }
@@ -294,8 +299,8 @@ if ($Action -eq 'Resume') {
              'ওই প্রোগ্রামটা বন্ধ করে Start চালান, অথবা installer আবার চালান — ও ফাঁকা port বেছে সব জায়গায় বসিয়ে দেবে।')
     } else {
         Show-BridgeWindow 'Pause উঠে গেছে' `
-            ("কিন্তু Bridge-এর জানালাটা খোলা নেই। Desktop-এর 'Techseba Bridge - Start'-এ ডাবল-ক্লিক করুন।`n`n" +
-             'Pause removed, but the bridge window is not open. Double-click Start.')
+            ("কিন্তু Bridge চলছে না। Techseba Bridge app খুলে ওখান থেকে চালু করুন।`n`n" +
+             'Pause removed, but the bridge is not running. Open the app to start it.')
     }
     exit 0
 }
@@ -339,9 +344,9 @@ if ($state.State -eq 'ours') {
         exit 3
     }
     Show-BridgeWindow 'Techseba Bridge আগেই চলছে' `
-        ("এই PC-তে Bridge-এর জানালা আগেই খোলা আছে (port $Port), তাই আরেকটা খুললাম না।`n`n" +
-         "নতুন pairing code চাইলে আগে ওই কালো জানালাটা বন্ধ করুন, তারপর 'Techseba Bridge - Pair' চালান।`n`n" +
-         "Already running on port $Port. Close its window first for a new code.")
+        ("এই PC-তে Bridge আগেই চলছে (port $Port), তাই আরেকটা চালু করলাম না।`n`n" +
+         "অবস্থা দেখতে বা নতুন pairing code পেতে Techseba Bridge app খুলুন।`n`n" +
+         "Already running on port $Port. Open the app for its state or a new code.")
     exit 0
 }
 if ($state.State -eq 'other') {
@@ -355,7 +360,7 @@ if ($state.State -eq 'other') {
         ("এটা Techseba Bridge নয়: $who এখন port $Port দখল করে আছে, তাই Bridge চালু হয়নি। " +
          "আমরা ওই প্রোগ্রামটা বন্ধ করিনি — সিদ্ধান্ত আপনার।`n`n" +
          "দুটো পথ: ওই প্রোগ্রামটা বন্ধ করে আবার চালান, অথবা installer আবার চালান — " +
-         "ও ফাঁকা port বেছে shortcut, firewall, সব জায়গায় বসিয়ে দেবে। এখান থেকে চুপিচুপি port বদলে দিলে shortcut আর firewall পুরোনোটাতেই থেকে যেত।`n`n" +
+         "ও ফাঁকা port বেছে app-এর আইকন, firewall, সব জায়গায় বসিয়ে দেবে। এখান থেকে চুপিচুপি port বদলে দিলে আইকন আর firewall পুরোনোটাতেই থেকে যেত।`n`n" +
          "Port $Port is held by another program. Close it, or run the installer again to move everything to a free port.")
     exit 3
 }

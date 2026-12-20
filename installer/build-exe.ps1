@@ -21,11 +21,22 @@
       Nothing in this project unblocks files for anybody, weakens Smart
       App Control, or offers a paste-this-one-liner detour; a signing
       certificate is the honest end of this problem.
-    * The normal installer does not need this at all: it installs Python
-      through winget and runs the plain, readable .py file, which anyone
-      can open and check.  The .exe is only for people who would rather not
-      have Python.  If the .exe sits next to the installer (or in ..\dist),
-      the installer uses it and skips Python.
+    * The normal installer does not need this at all, and since v0.4.0 it
+      does not use it either: the product is the app window
+      (app\techseba_bridge_app.py, Tkinter), which needs Python anyway and
+      expects techseba_bridge_agent.py beside it in the install folder.
+      An .exe-only install would be a bridge with no window to start, stop
+      or pair it from, so the installer installs Python through winget and
+      runs the plain, readable .py files, which anyone can open and check.
+      It even removes an earlier install's .exe agent, so nothing a version
+      behind is left for the control script to prefer.
+    * This script therefore remains only for an agent somebody runs by
+      hand, from a terminal, knowing what they are doing.  It does not
+      build the app: a PyInstaller Tkinter build is possible in principle,
+      but it is untested here, it would be unsigned like everything above,
+      and the app's contract is a .py agent beside it - so this project
+      does not claim one.  If that is ever done properly, it is done with
+      a signing certificate and a real Windows test, not as a flag here.
     * It is a CONSOLE build on purpose.  The visible window is the safety
       feature: close it and access ends.  Never build this with --noconsole.
 

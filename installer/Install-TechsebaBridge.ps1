@@ -14,9 +14,38 @@
     Nothing has to be set up by hand: no VNC, no SSH key, no forwarder, no
     proxy, no port forwarding.  This installer installs Tailscale and Python
     if they are missing (official packages only, through winget), copies the
-    agent, makes the desktop shortcuts, adds a firewall rule that only your
-    own Tailscale network can use, and starts the bridge showing a pairing
-    code.
+    agent and its app window, makes the one shortcut, adds a firewall rule
+    that only your own Tailscale network can use, and starts the bridge
+    showing a pairing code.
+
+    One app afterwards, not a black window
+    --------------------------------------
+    Setup leaves ONE shortcut, "Techseba Bridge", on the desktop and in the
+    Start menu: the Tkinter app in app\, copied next to the agent and opened
+    with pythonw.exe, so no console appears behind it.  Start, stop, pause,
+    a new pairing code, permissions, the log, autostart, updates and
+    uninstall all live in that one window.  The old Start / Pair / Pause /
+    Resume PowerShell shortcuts are not made any more, and an earlier
+    install's are removed by name - a black terminal is no place to send an
+    ordinary person.  TechsebaBridge-Control.ps1 itself stays in the install
+    folder for anyone who wants it; nothing points at it.
+
+    That is also why Python is no longer optional and a ready-made
+    techseba-bridge-agent.exe is no longer used here: the app window is
+    Python (Tkinter) and expects techseba_bridge_agent.py beside it, so an
+    .exe-only install would leave a bridge with no window to control it
+    from.  Python without Tkinter is said plainly, with the python.org fix,
+    never installed around.
+
+    Who starts the agent at the end, and why it is this installer: success
+    here means PROVED (below), and only the installer holds the code file
+    that proves the code in the big final window is real.  It starts the
+    agent directly - pythonw.exe, no console, its banner (which carries the
+    code) written to no log anywhere - proves it, shows the code big with a
+    Copy button, and when that window closes it opens the app with --start.
+    The app recognises the already-running agent (runtime.json / /health)
+    and simply shows it: --start means "make sure it is running", never
+    "restart it", so the code the owner just sent stays alive.
 
     Honest success, learned the hard way
     -------------------------------------
@@ -30,7 +59,7 @@
       our own Bridge ({"name":"techseba-bridge"}) from a stranger.  A
       stranger means a clear Bengali window naming it, with real choices -
       close that window and look again, use the next free port, or cancel.
-      The chosen port then goes everywhere: shortcuts, firewall,
+      The chosen port then goes everywhere: the app shortcut, firewall,
       config.json, install.json, the final window and the copied text
       ("Address: IP:PORT", always with the port).
     * "Done" is shown only when it is PROVED: the agent wrote the pairing
@@ -62,9 +91,10 @@
     ---------------------------
     Every window is Bengali first, in Nirmala UI (the Bengali font Windows
     ships), so conjuncts shape properly.  The classic black console cannot
-    shape Bengali at all, so this console speaks English only, and the agent
-    is opened in Windows Terminal when it exists (proper shaping) or with
-    --plain-console when it does not.  No registry font hacks.
+    shape Bengali at all, so this console speaks English only, and no bridge
+    console is opened at all any more: the agent runs behind the app window,
+    which is where its state, its log and its Stop button are.  No registry
+    font hacks.
 
     Smart App Control / the internet mark
     -------------------------------------
@@ -78,8 +108,7 @@
     guide (SETUP.md): right-click the ZIP > Properties > Unblock, then
     extract again.  Smart App Control stays on.  The real long-term fix is
     a code-signing certificate.  All this script does is notice the mark
-    and explain it, when it could actually get in the way (a ready-made
-    .exe agent).
+    and explain it, in case a later window is refused.
 
     No hidden persistence, no antivirus evasion, no downloaded code except
     official Tailscale / Python through winget.
@@ -460,13 +489,13 @@ function Resolve-BridgePort([int]$Wanted, [int]$Step = 1) {
         if ($state.State -eq 'ours') {
             $answer = Show-ChoiceWindow -Step $Step -Problem `
                 -Heading 'Techseba Bridge আগেই চলছে' `
-                -Body ("এই PC-তে Techseba Bridge-এর একটা জানালা আগেই খোলা আছে (port $Wanted)। " +
+                -Body ("এই PC-তে Techseba Bridge আগেই চলছে (port $Wanted)। " +
                        "একসঙ্গে দুটো চালানো ঠিক হবে না — কোনটা আসল, সেটাই গুলিয়ে যাবে।`n`n" +
-                       "নতুন করে সেটআপ করতে চাইলে আগে ওই কালো Techseba Bridge জানালাটা বন্ধ করুন, " +
-                       "তারপর নিচের প্রথম বোতামে চাপ দিন।`n`n" +
-                       "Techseba Bridge is already running on port $Wanted. Close its black window first, then look again.") `
+                       "নতুন করে সেটআপ করতে চাইলে আগে Techseba Bridge app-এর ভেতর থেকে Stop করুন, " +
+                       "তারপর নিচের প্রথম বোতামে চাপ দিন। Bridge যেমন চলছে তেমনই রাখতে চাইলে বাতিল করুন।`n`n" +
+                       "Techseba Bridge is already running on port $Wanted. Stop it in the app first, then look again.") `
                 -Choices @(
-                    @{ Text = 'কালো জানালা বন্ধ করেছি — আবার দেখো'; Value = 'retry'; Primary = $true },
+                    @{ Text = 'App থেকে Stop করেছি — আবার দেখো'; Value = 'retry'; Primary = $true },
                     @{ Text = 'বাতিল / Cancel'; Value = 'cancel' }
                 )
             if ($answer -ne 'retry') { return $null }
@@ -677,7 +706,7 @@ function Show-SetupForm {
     $chkCommands = Add-Check 'সহকারীকে command চালাতে দেওয়া / Allow commands' `
         'বন্ধ থাকাই নিরাপদ, আর সেটাই স্বাভাবিক। চালু করলে সহকারী এই PC-তে যেকোনো command চালাতে পারবে — স্ক্রিন, মাউস, কিবোর্ড, ফাইলের জন্য এটা লাগে না। Off is the safe default.'
     $chkAutoStart = Add-Check 'Windows চালু হলে নিজে শুরু হবে / Start with Windows' `
-        'চালু করলে Startup ফোল্ডারে সাধারণ একটা shortcut বসবে, জানালাটা চোখের সামনেই খুলবে, লুকানো কিছু নয়। যেকোনো সময় মুছে ফেলা যায়। A visible Startup shortcut, nothing hidden.'
+        'চালু করলে Startup ফোল্ডারে সাধারণ একটা shortcut বসবে: Windows চালু হলে app-এর জানালাটাই চোখের সামনে খুলবে, Bridge চালু অবস্থায়, লুকানো কিছু নয়। App-এর ভেতর থেকেই বন্ধ করা যায়। A visible Startup shortcut, nothing hidden.'
     $chkKeepAwake = Add-Check 'PC-কে ঘুমাতে না দেওয়া / Keep this PC awake' `
         'PC ঘুমিয়ে গেলে বা স্ক্রিন লক হলে সহকারী কিছুই দেখতে পায় না। চালু করলে চার্জে থাকা অবস্থায় ঘুম আর স্ক্রিন-বন্ধ দুটোই বন্ধ হবে (বিদ্যুৎ একটু বেশি খরচ হবে)। Uninstall-এ আগের মতো করে দেওয়া যায়।'
     End-Card
@@ -685,7 +714,7 @@ function Show-SetupForm {
     # ---- card: consent, on its own so it cannot be skimmed past -------------
     Add-Card 'আপনার সম্মতি'
     $chkConsent = Add-Check 'আমি এই PC-র মালিক, আর আমি নিজে এই সেটআপ করছি' `
-        'আমার সহকারী আমার Tailscale নেটওয়ার্ক দিয়ে এই PC-র স্ক্রিন দেখতে, মাউস-কিবোর্ড চালাতে আর ফাইল নিতে-দিতে পারবে। জানালা বন্ধ করলেই বা Pause করলেই সঙ্গে সঙ্গে বন্ধ। I own this PC and I am turning this on myself.'
+        'আমার সহকারী আমার Tailscale নেটওয়ার্ক দিয়ে এই PC-র স্ক্রিন দেখতে, মাউস-কিবোর্ড চালাতে আর ফাইল নিতে-দিতে পারবে। App-এর ভেতর থেকে Stop বা Pause করলেই সঙ্গে সঙ্গে বন্ধ। I own this PC and I am turning this on myself.'
     End-Card
 
     # A little air under the last card, so the scroll does not end abruptly.
@@ -788,7 +817,11 @@ function Show-FinalWindow {
         [string]$AssistantName,
         [string]$Ip,
         [int]$PortNumber,
-        [string]$Code
+        [string]$Code,
+        # pythonw.exe was not there, so the app opens with a console
+        # behind it.  Said here, where the owner is reading, not buried
+        # in a console they were never meant to look at.
+        [switch]$AppHasConsole
     )
     if (-not $Code) { throw 'Internal error: the final window must never open without a pairing code.' }
 
@@ -805,8 +838,13 @@ function Show-FinalWindow {
         $intro = 'নিচের লেখাটা আপনার AI সহকারীকে দিন — আর কিছু লাগবে না।'
     }
     $nextSteps = ("এরপর যা হবে: $who এই কোড দিয়ে একবার জোড়া লাগাবে, তারপর কোডটা নিজে থেকেই মরে যাবে। " +
-                  'কালো Techseba Bridge জানালাটা খোলা রাখুন — ওটা বন্ধ করলেই ঢোকা বন্ধ। ' +
-                  'Desktop-এ Start / Pair / Pause / Resume আছে; থামাতে চাইলে Pause।')
+                  'কোডটা পাঠিয়ে এই জানালা বন্ধ করলেই Techseba Bridge app-টা খুলবে — এরপর থেকে সব ওই একটা জানালাতেই: ' +
+                  'চালু, বন্ধ, Pause, নতুন কোড, লগ। থামাতে চাইলে app-এর ভেতর থেকে Stop বা Pause করুন। ' +
+                  'Desktop আর Start menu-তে একটাই "Techseba Bridge" আইকন আছে।')
+    if ($AppHasConsole) {
+        $nextSteps += (' একটা সৎ কথা: এই PC-র Python-এ pythonw.exe নেই, তাই app-এর পেছনে একটা কালো জানালা দেখা যাবে। ' +
+                       'ওটা Bridge নয়, Python-এর নিজের জানালা; python.org থেকে Python আবার বসালে ওটা আর থাকবে না।')
+    }
 
     $introFont = Get-UIFont 12.5
     $nextFont = Get-UIFont 10.5
@@ -1012,6 +1050,19 @@ function Ensure-Tailscale {
     return $ip
 }
 
+function Test-Tkinter([string]$Python) {
+    # The app window IS Tkinter, so this is checked for real - a Python
+    # installed without tcl/tk (the embeddable zip, or a custom install
+    # with the box unticked) would leave an icon that opens nothing.
+    if (-not $Python) { return $false }
+    try {
+        & $Python -c 'import tkinter' 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
 function Find-Python {
     $candidates = @()
     foreach ($version in '313', '312', '311', '310') {
@@ -1024,42 +1075,85 @@ function Find-Python {
             $candidates += $command.Source
         }
     }
+    # A Python that can open the window wins over a newer one that cannot:
+    # two Pythons on one PC is ordinary, and picking the windowless one
+    # would send the owner off to reinstall something they already have.
+    $windowless = $null
     foreach ($candidate in ($candidates | Select-Object -Unique)) {
         if (-not ($candidate -and (Test-Path $candidate))) { continue }
         try {
             $version = & $candidate -c 'import sys; print(sys.version_info[0] * 100 + sys.version_info[1])' 2>$null
-            if ([int]$version -ge 310) { return $candidate }
-        } catch { }
+            if ([int]$version -lt 310) { continue }
+        } catch { continue }
+        if (Test-Tkinter $candidate) { return $candidate }
+        if (-not $windowless) { $windowless = $candidate }
     }
+    # Returned anyway, so the caller can say exactly what is wrong with
+    # the Python that IS here, instead of "Python is missing".
+    return $windowless
+}
+
+function Get-AppPython([string]$Python) {
+    # pythonw.exe beside python.exe: the same Python, no console.  That
+    # one file is the difference between an app and an app with a black
+    # window behind it.  $null when it is not there, and the caller says
+    # so rather than quietly leaving the console to be discovered.
+    if (-not $Python) { return $null }
+    $pythonw = Join-Path (Split-Path $Python -Parent) 'pythonw.exe'
+    if (Test-Path $pythonw) { return $pythonw }
     return $null
 }
 
 function Ensure-Python {
-    Write-Step 'Python (runs the bridge; nothing else is downloaded)'
+    Write-Step 'Python, with Tkinter (the bridge and its app window; nothing else is downloaded)'
     $python = Find-Python
-    if ($python) { Write-Note "Found: $python"; return $python }
+    if ($python -and (Test-Tkinter $python)) {
+        Write-Note "Found, and its window library with it: $python"
+        return $python
+    }
 
-    [void](Install-WithWinget 'Python.Python.3.12' 'Python 3.12' 'user')
-    $python = Find-Python
-    while (-not $python) {
+    if (-not $python) {
+        # winget's Python is python.org's own installer, tcl/tk included.
+        [void](Install-WithWinget 'Python.Python.3.12' 'Python 3.12' 'user')
+        $python = Find-Python
+    }
+
+    while (-not ($python -and (Test-Tkinter $python))) {
+        if ($python) {
+            # Here, but windowless.  Never install around this quietly:
+            # the bridge would run and its app would not open, and the
+            # owner would be the one to find out.
+            $heading = 'Python আছে, কিন্তু জানালার অংশটা নেই'
+            $body = ("এই PC-র Python-এ Tkinter নেই ($python), আর Techseba Bridge-এর app জানালাটাই Tkinter দিয়ে তৈরি। " +
+                     "এভাবে বসিয়ে দিলে Bridge চলত, কিন্তু আইকনে চাপ দিলে কিছুই খুলত না — তাই থামছি।`n`n" +
+                     "ঠিক করার পথ, দুটোর একটা:`n" +
+                     "১। Windows Settings > Apps > Python > Modify > Modify, তারপর 'tcl/tk and IDLE' ঘরে টিক দিয়ে Install।`n" +
+                     "২। অথবা খোলা python.org পেজ থেকে Python 3.12 নামিয়ে সাধারণভাবে ইনস্টল করুন (tcl/tk ওতে থাকেই), " +
+                     "প্রথম পর্দায় 'Add python.exe to PATH' ঘরে টিক দিয়ে।`n`n" +
+                     "হয়ে গেলে নিচের বোতামে চাপ দিন — সেটআপ এখান থেকেই এগোবে।`n`n" +
+                     "This Python has no Tkinter, and the app window is Tkinter. Modify the Python install and tick 'tcl/tk and IDLE', or install Python 3.12 from python.org.")
+        } else {
+            $heading = 'Python ইনস্টল করুন'
+            $body = ("Python-এর অফিসিয়াল পেজ খুলেছে। Python 3.12 নামিয়ে সাধারণভাবে ইনস্টল করুন — ইনস্টলের প্রথম পর্দায় " +
+                     "'Add python.exe to PATH' ঘরে টিক দিতে ভুলবেন না, আর 'tcl/tk and IDLE' ঘরটা যেমন টিক দেওয়া আছে তেমনই রাখুন " +
+                     "(Bridge-এর জানালাটা ওটা দিয়েই তৈরি)। তারপর এখানে ফিরে আসুন।`n`n" +
+                     "Install Python 3.12 from the official page (tick 'Add python.exe to PATH', keep 'tcl/tk and IDLE').")
+        }
         Start-Process 'https://www.python.org/downloads/'
-        $answer = Show-ChoiceWindow -Step 2 `
+        $answer = Show-ChoiceWindow -Step 2 -Problem:([bool]$python) `
             -Title 'Techseba Bridge - Python' `
-            -Heading 'Python ইনস্টল করুন' `
-            -Body ("Python-এর অফিসিয়াল পেজ খুলেছে। Python 3.12 নামিয়ে ইনস্টল করুন — ইনস্টলের প্রথম পর্দায় " +
-                   "'Add python.exe to PATH' ঘরে টিক দিতে ভুলবেন না। তারপর এখানে ফিরে আসুন।`n`n" +
-                   "Install Python 3.12 from the official page (tick 'Add python.exe to PATH').") `
+            -Heading $heading -Body $body `
             -Choices @(
-                @{ Text = 'ইনস্টল হয়ে গেছে — এগিয়ে যাও'; Value = 'ok'; Primary = $true },
+                @{ Text = 'হয়ে গেছে — আবার দেখো'; Value = 'ok'; Primary = $true },
                 @{ Text = 'এখন থাক / Stop the setup'; Value = 'cancel' }
             )
         if ($answer -ne 'ok') {
-            throw 'Setup stopped: Python is not installed yet. Run the installer again any time.'
+            throw 'Setup stopped: Python with Tkinter is not ready yet. Nothing half-installed; run the installer again any time.'
         }
         Update-PathFromRegistry
         $python = Find-Python
     }
-    Write-Note "Installed: $python"
+    Write-Note "Ready, window and all: $python"
     return $python
 }
 
@@ -1079,24 +1173,72 @@ function Find-AgentSource {
     return $null
 }
 
-function Find-AgentExe {
-    foreach ($place in @((Join-Path $PSScriptRoot 'techseba-bridge-agent.exe'),
-                         (Join-Path $PSScriptRoot '..\dist\techseba-bridge-agent.exe'))) {
+function Find-AppSource {
+    # The window, found the same three ways as the agent.  Required: an
+    # agent without it is the black-window days this version ends.
+    $places = @(
+        (Join-Path $PSScriptRoot '..\app\techseba_bridge_app.py'),
+        (Join-Path $PSScriptRoot 'techseba_bridge_app.py'),
+        (Join-Path $PSScriptRoot 'app\techseba_bridge_app.py')
+    )
+    foreach ($place in $places) {
         if (Test-Path $place) { return (Resolve-Path $place).Path }
     }
     return $null
 }
 
-function New-BridgeShortcut([string]$Path, [string]$Action, [string]$Description) {
+function Get-AppArguments([switch]$Start) {
+    # Install folder, state folder and the port the owner actually settled
+    # on, written in - so a PC that moved off 8765 opens the app on the
+    # port the firewall and the records use.  Quoted, for a user folder
+    # with a space in its name.
+    $app = Join-Path $InstallDir 'techseba_bridge_app.py'
+    $arguments = "`"$app`" --install-dir `"$InstallDir`" --state-dir `"$StateDir`" --port $Port"
+    if ($Start) { $arguments += ' --start' }
+    return $arguments
+}
+
+function New-AppShortcut([string]$Path, [string]$Description, [switch]$Start) {
+    # The one shortcut.  pythonw.exe when this Python has it (no console
+    # at all); python.exe when it does not, which the final window says
+    # out loud.  No icon file is invented: the shortcut carries Python's
+    # own until the project ships a real one.
+    $folder = Split-Path $Path -Parent
+    if ($folder -and -not (Test-Path $folder)) {
+        New-Item -ItemType Directory -Force -Path $folder | Out-Null
+    }
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut($Path)
-    $shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $control = Join-Path $InstallDir 'TechsebaBridge-Control.ps1'
-    # $Port here is the port the owner actually settled on, not blindly 8765.
-    $shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$control`" -Action $Action -Port $Port"
+    $shortcut.TargetPath = $script:AppPython
+    $shortcut.Arguments = Get-AppArguments -Start:$Start
     $shortcut.WorkingDirectory = $InstallDir
     $shortcut.Description = $Description
     $shortcut.Save()
+}
+
+function Remove-OldTerminalShortcuts {
+    # An earlier install's Start / Pair / Pause / Resume, ours by exact
+    # name only, on the desktop and in the Start menu - nothing else is
+    # touched.  Leaving them would leave two ways in, one of them a
+    # PowerShell window, and the owner wondering which is real.
+    $removed = @()
+    $folders = @([Environment]::GetFolderPath('Desktop'),
+                 [Environment]::GetFolderPath('Programs'))
+    foreach ($folder in $folders) {
+        if (-not $folder) { continue }
+        foreach ($name in 'Start', 'Pair', 'Pause', 'Resume') {
+            $path = Join-Path $folder "Techseba Bridge - $name.lnk"
+            if (Test-Path $path) {
+                Remove-Item $path -Force -ErrorAction SilentlyContinue
+                if (-not (Test-Path $path)) { $removed += $name }
+            }
+        }
+    }
+    if ($removed.Count -gt 0) {
+        Write-Note ("Removed the old terminal shortcuts: " +
+                    (($removed | Select-Object -Unique) -join ' / ') +
+                    '. One app now.')
+    }
 }
 
 function Get-PowerSettingSeconds([string]$SubGroup, [string]$Setting) {
@@ -1165,7 +1307,7 @@ function Ensure-FirewallRule {
 
 function Publish-Setup($Setup) {
     <#
-        Config, shortcuts, firewall and the install record - all with the
+        Config, the app shortcut, firewall and the install record - all with the
         port in $Port right now.  Called again if the port has to change on
         a retry, so nothing is ever left pointing at the old one.  The
         firewall is only touched when the port really changed, so Windows
@@ -1197,21 +1339,42 @@ function Publish-Setup($Setup) {
     $config | ConvertTo-Json | Set-Content -Path $configPath -Encoding UTF8
     Write-Note "Config: $configPath (port $Port)"
 
-    Write-Step "Desktop shortcuts (port $Port)"
-    $desktop = [Environment]::GetFolderPath('Desktop')
-    New-BridgeShortcut (Join-Path $desktop 'Techseba Bridge - Start.lnk')  'Start'  'Start Techseba Bridge (visible window; close it to stop access)'
-    New-BridgeShortcut (Join-Path $desktop 'Techseba Bridge - Pair.lnk')   'Pair'   'Show a new pairing code (the old client is revoked)'
-    New-BridgeShortcut (Join-Path $desktop 'Techseba Bridge - Pause.lnk')  'Pause'  'Pause Techseba Bridge at once'
-    New-BridgeShortcut (Join-Path $desktop 'Techseba Bridge - Resume.lnk') 'Resume' 'Allow Techseba Bridge again'
-    Write-Note 'Start / Pair / Pause / Resume are on your desktop.'
+    Write-Step "One shortcut: the Techseba Bridge app (port $Port)"
+    Remove-OldTerminalShortcuts
+    $description = 'Techseba Bridge - your own PC, your own assistant. Start, stop, pause, a new code and the log, in one window.'
+    New-AppShortcut (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Techseba Bridge.lnk') $description
+    # The Start menu too, where people look for a program they installed.
+    New-AppShortcut (Join-Path ([Environment]::GetFolderPath('Programs')) 'Techseba Bridge.lnk') $description
+    if ($script:AppHasConsole) {
+        Write-Note 'One "Techseba Bridge" on the desktop and in the Start menu (this Python has no pythonw.exe, so a console will sit behind the app - the last window says so).'
+    } else {
+        Write-Note 'One "Techseba Bridge" on the desktop and in the Start menu, opened with pythonw.exe: no black window.'
+    }
 
     $startupShortcut = Join-Path ([Environment]::GetFolderPath('Startup')) 'Techseba Bridge.lnk'
     if ($choices.AutoStart) {
-        New-BridgeShortcut $startupShortcut 'Start' 'Techseba Bridge, started with Windows because the owner asked for it'
-        Write-Note "It will start with Windows, visibly: $startupShortcut"
-    } elseif (Test-Path $startupShortcut) {
-        Remove-Item $startupShortcut -Force
-        Write-Note 'Removed the old start-with-Windows shortcut (you did not tick it).'
+        # The app itself, with --start: the bridge comes up AND its window
+        # is there to be seen, with Stop in it.  Never a silent agent, and
+        # never a console.
+        New-AppShortcut $startupShortcut 'Techseba Bridge, started with Windows because the owner asked for it' -Start
+        # Not both: the app's .cmd fallback would open a second window.
+        $startupCmd = Join-Path ([Environment]::GetFolderPath('Startup')) 'Techseba Bridge.cmd'
+        if (Test-Path $startupCmd) { Remove-Item $startupCmd -Force -ErrorAction SilentlyContinue }
+        Write-Note "It will start with Windows, as its own window: $startupShortcut"
+    } else {
+        # The shortcut and the app's .cmd fallback both: "you did not tick
+        # it" must mean it does not start with Windows.
+        $removedStartup = $false
+        foreach ($old in @($startupShortcut,
+                           (Join-Path ([Environment]::GetFolderPath('Startup')) 'Techseba Bridge.cmd'))) {
+            if (Test-Path $old) {
+                Remove-Item $old -Force -ErrorAction SilentlyContinue
+                $removedStartup = $true
+            }
+        }
+        if ($removedStartup) {
+            Write-Note 'Removed the old start-with-Windows entry (you did not tick it).'
+        }
     }
 
     if ($Setup.FirewallPort -ne $Port) {
@@ -1233,14 +1396,17 @@ function Publish-Setup($Setup) {
         power_before   = $Setup.PowerBefore
         firewall_rule  = [bool]$Setup.FirewallAdded
         python         = $Setup.Python
+        # One window, not four PowerShell shortcuts (v0.4.0 onwards).
+        app            = 'techseba_bridge_app.py'
+        app_python     = $script:AppPython
     } | ConvertTo-Json -Depth 4 |
         Set-Content -Path (Join-Path $InstallDir 'install.json') -Encoding UTF8
 }
 
-function Start-BridgeAndProveIt([string]$Ip, [bool]$PlainWindow) {
+function Start-BridgeAndProveIt([string]$Ip) {
     <#
-        Start the agent (visibly, through the same Control script the
-        shortcuts use) and then PROVE it, instead of hoping:
+        Start the agent directly - no console window, no PowerShell in
+        between - and then PROVE it, instead of hoping:
 
         1. the pairing code arrives in the code file, which the agent
            writes only after it really bound the port (--code-file) - the
@@ -1250,20 +1416,31 @@ function Start-BridgeAndProveIt([string]$Ip, [bool]$PlainWindow) {
            name=techseba-bridge AND pairing_open=true.
 
         Both, or it did not work, and the caller says so plainly.
+
+        pythonw.exe when this Python has it, so there is no console at all;
+        otherwise python.exe hidden.  Either way nothing is redirected to a
+        file: the agent's banner carries the pairing code, and a code in a
+        log is a code left lying around.  What a failed start loses in
+        console words it keeps in its exit code (3 the port was taken, 4
+        the code file could not be written, 1 Tailscale or the desktop),
+        and the problem window translates that instead of shrugging.
+
+        The app is opened afterwards, by the caller, once the code has been
+        shown: only this installer holds the code file, so only it can
+        prove the code in that window is real.
     #>
     $codeFile = Join-Path $env:TEMP ("techseba-bridge-code-" + [Guid]::NewGuid().ToString('N') + '.txt')
-    $control = Join-Path $InstallDir 'TechsebaBridge-Control.ps1'
-    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', "`"$control`"",
-                   '-Action', 'Pair', '-Port', "$Port", '-CodeFile', "`"$codeFile`"")
-    if ($PlainWindow) {
-        # A retry after a window that never proved itself: skip Windows
-        # Terminal and use the plain console, so one odd terminal setup
-        # cannot block the whole installation.
-        $arguments += '-NoTerminal'
-    }
+    $agent = Join-Path $InstallDir 'techseba_bridge_agent.py'
+    $arguments = @('-u', "`"$agent`"", '--port', "$Port", '--pair',
+                   '--code-file', "`"$codeFile`"")
 
-    Write-Note "Opening the bridge window on ${Ip}:${Port} and waiting for proof, not promises..."
-    Start-Process powershell.exe -ArgumentList $arguments
+    Write-Note "Starting the bridge on ${Ip}:${Port} (no console window) and waiting for proof, not promises..."
+    if ($script:AppHasConsole) {
+        $process = Start-Process $script:AppPython -ArgumentList $arguments `
+            -WindowStyle Hidden -PassThru
+    } else {
+        $process = Start-Process $script:AppPython -ArgumentList $arguments -PassThru
+    }
 
     $code = ''
     $health = $null
@@ -1278,14 +1455,17 @@ function Start-BridgeAndProveIt([string]$Ip, [bool]$PlainWindow) {
             }
             $health = Get-BridgeHealth $Ip $Port 800
             if ($code -and (Test-IsOurBridge $health) -and $health.pairing_open) {
-                return @{ Ok = $true; Code = $code; Reason = ''; State = $null }
+                return @{ Ok = $true; Code = $code; Reason = ''; State = $null; ExitCode = $null }
             }
+            # Died already?  A minute of hoping helps nobody, and its exit
+            # code is the honest part of the story.
+            if ($process -and $process.HasExited) { break }
             # Somebody else grabbed the port while we were installing?
             # No point waiting the whole 35 seconds to say so.
             if (-not $code -and ((Get-Date) - $started).TotalSeconds -gt 8) {
                 $state = Get-PortState $Port
                 if ($state.State -eq 'other') {
-                    return @{ Ok = $false; Code = ''; Reason = 'other'; State = $state }
+                    return @{ Ok = $false; Code = ''; Reason = 'other'; State = $state; ExitCode = $null }
                 }
             }
             Start-Sleep -Milliseconds 400
@@ -1295,15 +1475,65 @@ function Start-BridgeAndProveIt([string]$Ip, [bool]$PlainWindow) {
         if (Test-Path $codeFile) { Remove-Item $codeFile -Force -ErrorAction SilentlyContinue }
     }
 
+    $exitCode = $null
+    if ($process -and $process.HasExited) {
+        try { $exitCode = [int]$process.ExitCode } catch { }
+    }
     $state = Get-PortState $Port
     if ($state.State -eq 'other') {
-        return @{ Ok = $false; Code = ''; Reason = 'other'; State = $state }
+        return @{ Ok = $false; Code = ''; Reason = 'other'; State = $state; ExitCode = $exitCode }
     }
     if (Test-IsOurBridge $health) {
-        if (-not $code) { return @{ Ok = $false; Code = ''; Reason = 'no-code'; State = $state } }
-        return @{ Ok = $false; Code = ''; Reason = 'pairing-closed'; State = $state }
+        if (-not $code) { return @{ Ok = $false; Code = ''; Reason = 'no-code'; State = $state; ExitCode = $exitCode } }
+        return @{ Ok = $false; Code = ''; Reason = 'pairing-closed'; State = $state; ExitCode = $exitCode }
     }
-    return @{ Ok = $false; Code = ''; Reason = 'not-running'; State = $state }
+    return @{ Ok = $false; Code = ''; Reason = 'not-running'; State = $state; ExitCode = $exitCode }
+}
+
+function Open-BridgeApp {
+    <#
+        The app window, with --start: "make sure the bridge is running, then
+        show it".  The agent this installer just proved is recognised
+        (runtime.json / /health), not restarted, so the pairing code the
+        owner just sent stays alive.  Checked, not hoped: a window that
+        died in its first seconds is said plainly - and the bridge being
+        proved running is said in the same breath, so nobody panics.
+    #>
+    try {
+        $process = Start-Process $script:AppPython `
+            -ArgumentList (Get-AppArguments -Start) `
+            -WorkingDirectory $InstallDir -PassThru
+    } catch {
+        $process = $null
+    }
+    Start-Sleep -Seconds 2
+    if ($process -and -not $process.HasExited) {
+        Write-Note 'The Techseba Bridge app is open. Everything lives in that window now.'
+        return
+    }
+    # An app window that was already open may have taken this over and let
+    # the new copy go.  Ours by full path, or it does not count.
+    $app = Join-Path $InstallDir 'techseba_bridge_app.py'
+    $running = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+                 Where-Object { $_.CommandLine -and $_.CommandLine.Contains($app) })
+    if ($running.Count -gt 0) {
+        Write-Note 'The Techseba Bridge app window is already open.'
+        return
+    }
+    $why = ''
+    if ($process -and $process.HasExited) {
+        try { $why = "`n`n(App-টা $($process.ExitCode) নম্বর ভুল নিয়ে বন্ধ হয়ে গেছে।)" } catch { }
+    }
+    [void](Show-ChoiceWindow -Problem `
+        -Title 'Techseba Bridge - জানালাটা খুলল না' `
+        -Heading 'Bridge চলছে, কিন্তু app-এর জানালাটা খুলল না' `
+        -Body ("ভয় নেই: Bridge চালু আছে বলে প্রমাণ পাওয়া গেছে, আর কোডটা আপনি পেয়েছেন — সহকারী জোড়া লাগাতে পারবে। " +
+               "শুধু জানালাটা আসেনি।`n`n" +
+               "Desktop-এর 'Techseba Bridge' আইকনে আবার ডাবল-ক্লিক করে দেখুন। তবু না খুললে installer-টা আবার চালান; " +
+               "কিছু হারাবে না, আর Python-এ Tkinter আছে কিনা ও আবার যাচাই করে নেবে।" + $why + "`n`n" +
+               'The bridge is proved running and you have the code; only its window did not open.') `
+        -Choices @(@{ Text = 'ঠিক আছে / OK'; Value = 'ok'; Primary = $true }))
+    Write-Host '    The app window did not open; the bridge is still running.' -ForegroundColor Yellow
 }
 
 function Get-StartProblemText($Result, [string]$Ip) {
@@ -1319,16 +1549,23 @@ function Get-StartProblemText($Result, [string]$Ip) {
         'no-code' {
             return ('Bridge চলছে, কিন্তু pairing code আমাদের হাতে আসেনি। ' +
                     'কোড ছাড়া সহকারী জোড়া লাগাতে পারবে না, তাই এটাকে হয়ে গেছে বলা যাবে না। ' +
-                    'কালো জানালাটা বন্ধ করে আবার চেষ্টা করুন।')
+                    'App-এর ভেতর থেকে Stop করে আবার চেষ্টা করুন।')
         }
         'pairing-closed' {
             return ('Bridge চলছে, কিন্তু এখন জোড়া লাগানোর দরজা বন্ধ — কোডটা আর কাজ করবে না। ' +
-                    'কালো জানালাটা বন্ধ করে আবার চেষ্টা করলে নতুন কোড আসবে।')
+                    'App-এর ভেতর থেকে Stop করে আবার চেষ্টা করলে নতুন কোড আসবে।')
         }
         default {
-            return ("Bridge-এর জানালা খোলা হয়েছিল, কিন্তু ${Ip}:${Port} ঠিকানায় ওর সাড়া পাওয়া যায়নি। " +
-                    'কালো জানালায় লাল বা হলুদ লেখা থাকলে ওটাই আসল কারণ — একবার দেখে নিন। ' +
-                    'Tailscale Connected আছে কিনা, আর Windows firewall জিজ্ঞেস করলে "Allow access" দিয়েছেন কিনা, সেটাও দেখুন।')
+            # No console any more, so the agent's own exit code carries the
+            # reason - translated here, never left as a bare number.
+            $why = ''
+            switch ($Result.ExitCode) {
+                3 { $why = "কারণটা জানা: port $Port এর মধ্যে অন্য কিছু নিয়ে নিয়েছে, তাই Bridge থেমে গেছে। " }
+                4 { $why = 'কারণটা জানা: কোডের ফাইলটা লেখা যায়নি, তাই অর্ধেক অবস্থায় না চলে Bridge থেমে গেছে। ' }
+                1 { $why = 'কারণটা জানা: Tailscale-এর ঠিকানা পাওয়া যায়নি, অথবা এই session-এ স্ক্রিন পাওয়া যাচ্ছে না। ' }
+            }
+            return ("Bridge চালু করা হয়েছিল, কিন্তু ${Ip}:${Port} ঠিকানায় ওর সাড়া পাওয়া যায়নি। " + $why +
+                    'Tailscale Connected আছে কিনা দেখুন, আর Windows firewall জিজ্ঞেস করলে "Allow access" দিয়েছেন কিনা সেটাও।')
         }
     }
 }
@@ -1355,6 +1592,28 @@ if (Test-MarkOfTheWeb $PSCommandPath) {
     Write-Host '  Control off for this - and we will not unblock anything for you.' -ForegroundColor Yellow
 }
 
+# Before the form, not after it: nobody should fill in a form and only
+# then be told a file is missing.  The agent AND its app window, both
+# required - a ready-made techseba-bridge-agent.exe is deliberately not
+# used any more, because the app expects techseba_bridge_agent.py beside
+# it and an .exe-only bridge would have no window to control it from.
+$agentSource = Find-AgentSource
+$appSource = Find-AppSource
+if (-not $agentSource -or -not $appSource) {
+    $missing = @()
+    if (-not $agentSource) { $missing += 'agent\techseba_bridge_agent.py' }
+    if (-not $appSource) { $missing += 'app\techseba_bridge_app.py' }
+    [void](Show-ChoiceWindow -Problem `
+        -Title 'Techseba Bridge - ফাইল পাওয়া যাচ্ছে না' `
+        -Heading 'Bridge-এর ফাইল অর্ধেক আছে' `
+        -Body (("পাওয়া যাচ্ছে না: " + ($missing -join ', ')) + "`n`n" +
+               "জানালা ছাড়া Bridge বসিয়ে দিচ্ছি না — তাহলে চালু-বন্ধের জায়গাই থাকত না। " +
+               "পুরো Techseba Bridge ফোল্ডারটা খুলে (extract করে) তার ভেতর থেকে Install.bat চালান, ZIP-এর ভেতর থেকে নয়।`n`n" +
+               'Unzip the whole Techseba Bridge folder and run Install.bat from inside it.') `
+        -Choices @(@{ Text = 'ঠিক আছে / OK'; Value = 'ok'; Primary = $true }))
+    exit 1
+}
+
 # Before the form, before installing anything: is the port really ours to
 # use?  Finding this out at the end is what spoiled the first real setup.
 Write-Step "Checking port $Port first (who is listening, and is it really us?)"
@@ -1379,48 +1638,48 @@ if (-not $choices) {
 
 $ip = Ensure-Tailscale
 
-$agentExe = Find-AgentExe
-$agentSource = Find-AgentSource
-if (-not $agentExe -and -not $agentSource) {
-    throw ("Could not find the agent (agent\techseba_bridge_agent.py) next to this installer.`n" +
-           'Please unzip the whole Techseba Bridge folder and run Install.bat from inside it.')
-}
-
-if ($agentExe -and (Test-MarkOfTheWeb $agentExe)) {
-    # The one place the internet mark really bites: an unsigned .exe.
-    # Explain, let the owner decide, never unblock it ourselves.
-    $answer = Show-ChoiceWindow -Step 2 -Problem `
-        -Heading 'Windows এই প্রোগ্রামটা আটকাতে পারে' `
-        -Body ("Bridge-এর তৈরি .exe ফাইলটায় এখনো " + '"ইন্টারনেট থেকে নামানো"' + " চিহ্নটা আছে, " +
-               "আর ফাইলটা কোনো কোম্পানির সই করা নয়। Smart App Control চালু থাকলে Windows ওটা চালাতে নাও দিতে পারে।`n`n" +
-               "ঠিক পথটা হলো: নামানো ZIP ফাইলটায় ডান-ক্লিক > Properties > নিচে Unblock ঘরে টিক > OK, " +
-               "তারপর ZIP-টা আবার খুলে (extract করে) সেখান থেকে Install.bat চালানো। " +
-               "Smart App Control বন্ধ করবেন না, আর আমরাও আপনার হয়ে চিহ্নটা মুছে দেব না — ওটা আপনার নিজের সিদ্ধান্ত।`n`n" +
-               'The ready-made .exe still carries the internet mark and is unsigned, so Smart App Control may refuse it. Unblock the ZIP itself, extract again, and keep Smart App Control on.') `
-        -Choices @(
-            @{ Text = 'থামি — ZIP Unblock করে আবার আসছি'; Value = 'cancel'; Primary = $true },
-            @{ Text = 'তবু এভাবেই চেষ্টা করো'; Value = 'continue' }
-        )
-    if ($answer -ne 'continue') {
-        Write-Host 'Stopped, so the ZIP can be unblocked properly. Nothing was installed yet.'
-        exit 0
-    }
-}
-
-$python = $null
-if ($agentExe) {
-    Write-Step 'Bridge program (ready-made .exe, so Python is not needed)'
+$python = Ensure-Python
+$script:AppPython = Get-AppPython $python
+$script:AppHasConsole = -not $script:AppPython
+if ($script:AppHasConsole) {
+    $script:AppPython = $python
+    Write-Host '    This Python has no pythonw.exe, so the app will have a console' -ForegroundColor Yellow
+    Write-Host '    behind it. The last window tells the owner that, plainly.' -ForegroundColor Yellow
 } else {
-    $python = Ensure-Python
+    Write-Note "No console will appear: $($script:AppPython)"
 }
 
-Write-Step 'Copying the bridge'
+# Both files really are Python this PC can read, checked now - not at the
+# end, after everything else.  compile() in memory only: nothing is run
+# and no __pycache__ is left in the owner's downloaded folder.
+# Bytes, and no double quotes inside: Windows PowerShell mangles those on
+# the way to a native program, and compile() reads UTF-8 bytes itself.
+& $python -c "import pathlib, sys; [compile(pathlib.Path(n).read_bytes(), n, 'exec') for n in sys.argv[1:]]" $agentSource $appSource 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    [void](Show-ChoiceWindow -Step 2 -Problem `
+        -Heading 'Bridge-এর ফাইল পড়া যাচ্ছে না' `
+        -Body ("ফাইলের একটা এই PC-র Python পড়তে পারছে না — ফোল্ডারটা অর্ধেক নামানো বা পুরোনো হতে পারে।`n`n" +
+               "Techseba Bridge আবার নামিয়ে পুরো ফোল্ডারটা খুলে Install.bat চালান। কিছুই বসানো হয়নি।`n`n" +
+               'A Bridge file does not parse; download the whole folder again.') `
+        -Choices @(@{ Text = 'ঠিক আছে / OK'; Value = 'ok'; Primary = $true }))
+    exit 1
+}
+
+Write-Step 'Copying the bridge and its app window'
 New-Item -ItemType Directory -Force -Path $InstallDir, $StateDir | Out-Null
-if ($agentExe) {
-    Copy-Item $agentExe (Join-Path $InstallDir 'techseba-bridge-agent.exe') -Force
-} else {
-    Copy-Item $agentSource (Join-Path $InstallDir 'techseba_bridge_agent.py') -Force
-    Set-Content -Path (Join-Path $InstallDir 'python-path.txt') -Value $python -Encoding UTF8
+Copy-Item $agentSource (Join-Path $InstallDir 'techseba_bridge_agent.py') -Force
+# Beside the agent, which is where the app looks for it - and the
+# uninstaller beside both, which is where the app's Uninstall button
+# looks.  The control script stays for anyone who wants a terminal; no
+# shortcut points at it any more.
+Copy-Item $appSource (Join-Path $InstallDir 'techseba_bridge_app.py') -Force
+Set-Content -Path (Join-Path $InstallDir 'python-path.txt') -Value $python -Encoding UTF8
+# An earlier .exe install's agent would still be the one the control
+# script prefers, a version behind the app's.  Ours by name, so it goes.
+$oldExe = Join-Path $InstallDir 'techseba-bridge-agent.exe'
+if (Test-Path $oldExe) {
+    Remove-Item $oldExe -Force -ErrorAction SilentlyContinue
+    Write-Note 'Removed an earlier ready-made .exe agent; the app and the .py agent are the bridge now.'
 }
 Copy-Item (Join-Path $PSScriptRoot 'TechsebaBridge-Control.ps1') $InstallDir -Force
 foreach ($extra in 'Uninstall.ps1', 'Uninstall.bat') {
@@ -1455,25 +1714,52 @@ Publish-Setup $setup
 
 # ---- step 3: start it, prove it, only then celebrate -----------------------
 Write-Step 'Step 3 of 3: starting the bridge and proving it really runs'
+
+# A PAUSED file from before would let the agent start and even hand us a
+# code, while refusing the pairing itself - a "proved" setup whose code
+# does not work.  The owner's switch, so the owner decides, in a window.
+$pausedFile = Join-Path $StateDir 'PAUSED'
+if (Test-Path $pausedFile) {
+    $answer = Show-ChoiceWindow -Step 3 -Problem `
+        -Heading 'Bridge বন্ধ করা আছে' `
+        -Body ("এই PC-তে Bridge আগে থেকে Pause করা আছে।`n`n" +
+               "Pause থাকলে নতুন কোড এলেও সহকারী জোড়া লাগাতে পারবে না — তাই চুপিচুপি খুলে দিচ্ছি না, " +
+               "আবার কাজ না করা কোডও দিচ্ছি না।`n`n" +
+               "Pause তুলে সেটআপ শেষ করব? না বললে ফাইল আর আইকন যেমন বসেছে তেমনই থাকবে, " +
+               "পরে app-এর ভেতর থেকে নিজে চালু করতে পারবেন।`n`n" +
+               'The bridge is paused from before. Lift the pause and finish?') `
+        -Choices @(
+            @{ Text = 'Pause তুলে চালু করো'; Value = 'resume'; Primary = $true },
+            @{ Text = 'এখন থাক / Stop here'; Value = 'cancel' }
+        )
+    if ($answer -ne 'resume') {
+        Write-Host ''
+        Write-Host '  Left paused, as you said. No code was made; the app icon is in'
+        Write-Host '  place for when you want it.'
+        exit 0
+    }
+    Remove-Item $pausedFile -Force
+    Write-Note 'Pause lifted, at your word.'
+}
 $attempt = 1
 $result = $null
 while ($true) {
     $settled = Get-TailscaleIp
     if ($settled) { $ip = $settled }
 
-    $result = Start-BridgeAndProveIt $ip ($attempt -gt 1)
+    $result = Start-BridgeAndProveIt $ip
     if ($result.Ok) { break }
 
     Write-Host "    Not proved ($($result.Reason)). Setup is NOT finished yet." -ForegroundColor Yellow
     $extra = ''
     if ($attempt -eq 1) {
-        $extra = "`n`nআবার চেষ্টা করলে এবার সাধারণ কালো জানালায় খুলব, Windows Terminal ছাড়া — যাতে টার্মিনালের কোনো গণ্ডগোল সেটআপ আটকাতে না পারে।"
+        $extra = "`n`nআবার চেষ্টা করার আগে port-টা পুরোপুরি আবার যাচাই করা হবে, আর দরকার হলে ফাঁকা port বাছতে দেওয়া হবে।"
     }
     $answer = Show-ChoiceWindow -Step 3 -Problem `
         -Title 'Techseba Bridge - হয়নি / Not yet' `
         -Heading 'এখনো হয়নি — সত্যিটাই বলছি' `
         -Body ((Get-StartProblemText $result $ip) + $extra +
-               "`n`nসেটআপের বাকি সব হয়ে আছে (shortcut, firewall, সেটিংস), তাই আবার চেষ্টা করতে পুরোটা আবার করতে হবে না।" +
+               "`n`nসেটআপের বাকি সব হয়ে আছে (app-এর আইকন, firewall, সেটিংস), তাই আবার চেষ্টা করতে পুরোটা আবার করতে হবে না।" +
                "`n`nThe bridge did not prove itself, so there is no code to give anyone yet.") `
         -Choices @(
             @{ Text = 'আবার চেষ্টা করো'; Value = 'retry'; Primary = $true },
@@ -1482,15 +1768,15 @@ while ($true) {
     if ($answer -ne 'retry') {
         Write-Host ''
         Write-Host '  Setup did not finish: the bridge never proved it was running,' -ForegroundColor Yellow
-        Write-Host '  so there is no pairing code. Shortcuts and settings are in place;' -ForegroundColor Yellow
-        Write-Host "  double-click 'Techseba Bridge - Pair' on the desktop to try again," -ForegroundColor Yellow
+        Write-Host '  so there is no pairing code. The app and its settings are in place;' -ForegroundColor Yellow
+        Write-Host "  open 'Techseba Bridge' on the desktop to try again from its window," -ForegroundColor Yellow
         Write-Host '  or run this installer again.'
         exit 1
     }
 
     $attempt++
     # Whatever went wrong, the port gets the full check again - and if it
-    # changes, shortcuts, firewall and the records change with it.
+    # changes, the app shortcut, firewall and the records change with it.
     $resolved = Resolve-BridgePort $Port 3
     if ($null -eq $resolved) {
         Write-Host 'Cancelled. The bridge is not running and no code was made.'
@@ -1498,7 +1784,7 @@ while ($true) {
     }
     if ([int]$resolved -ne $Port) {
         $Port = [int]$resolved
-        Write-Note "Now using port $Port; updating shortcuts, firewall and records."
+        Write-Note "Now using port $Port; updating the app shortcut, firewall and records."
         Publish-Setup $setup
     }
 }
@@ -1509,8 +1795,12 @@ Write-Host "  Address      : ${ip}:${Port}" -ForegroundColor Green
 Write-Host "  Pairing code : $code   (10 minutes, once)" -ForegroundColor Green
 Write-Host '  Proved: the agent wrote that code after binding the port, and'
 Write-Host '  /health answered techseba-bridge with pairing open.'
-Write-Host '  Give the address and the code to your AI assistant. Keep the bridge window open.'
+Write-Host '  Give the address and the code to your AI assistant. The app window opens next.'
 Write-Host ''
 
+# The code first, in its own big window with Copy - it exists nowhere
+# else, so the app must not be a distraction in front of it.  Then the app.
 Show-FinalWindow -DeviceName $choices.DeviceName -AssistantName $choices.AssistantName `
-    -Ip $ip -PortNumber $Port -Code $code
+    -Ip $ip -PortNumber $Port -Code $code -AppHasConsole:$script:AppHasConsole
+
+Open-BridgeApp

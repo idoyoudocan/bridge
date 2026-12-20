@@ -21,9 +21,19 @@ is called; left blank, every window simply says "আপনার AI সহকা
     setup-form.py                              the form
     setup-form.py --final NAME ADDRESS CODE [ASSISTANT]
                                                the big "send this" window
+    setup-form.py --message TEXT               one plain window (an error,
+                                               or what is about to happen)
+    setup-form.py --question TITLE TEXT VALUE LABEL [VALUE LABEL ...]
+                                               one question, big buttons;
+                                               prints the chosen VALUE
 
 ADDRESS is IP:port, always: a PC that had to move off the usual port is
 only reachable if the port travels with the code.
+
+The message and question windows exist so the installer never has to make
+the owner read a terminal to decide something: zenity is tried first (it
+shapes Bengali properly), and these are the fallback when zenity is not
+there but tkinter is.
 """
 
 import getpass
@@ -125,7 +135,7 @@ def final_window(name: str, address: str, code: str, assistant: str = "") -> int
         # means no success window and nothing to copy.
         line("সেটআপ শেষ হয়নি", 20, True, ERROR, (28, 8))
         line("Bridge চালু হয়েছে বলে প্রমাণ পাওয়া যায়নি, তাই কোনো কোডও "
-             "দেখানো হচ্ছে না। Bridge-এর জানালায় কারণটা লেখা থাকবে — "
+             "দেখানো হচ্ছে না। Installer-এর জানালায় কারণটা লেখা থাকবে — "
              "port অন্য প্রোগ্রাম দখল করে থাকলে installer আবার চালালে "
              "অন্য ফাঁকা port বাছতে দেবে।", 11, pady=(4, 20))
         tk.Button(root, text="বন্ধ করো / Close", command=root.destroy,
@@ -146,7 +156,9 @@ def final_window(name: str, address: str, code: str, assistant: str = "") -> int
          (12, 0), card)
     line(code, 32, True, EMERALD, (2, 18), card)
 
-    line("Bridge-এর জানালাটা খোলা রাখুন — ওটা বন্ধ করলেই সহকারীর ঢোকা বন্ধ।",
+    line("কোডটা পাঠিয়ে এই জানালা বন্ধ করলেই Techseba Bridge app-টা খুলবে। "
+         "এরপর থেকে সব ওই একটা app-এই — চালু, বন্ধ, Pause, নতুন কোড। "
+         "থামাতে চাইলে app-এর ভেতর থেকে Stop বা Pause করুন।",
          10, False, MUTED, (14, 6))
 
     buttons = tk.Frame(root, bg=PAPER)
@@ -168,6 +180,46 @@ def final_window(name: str, address: str, code: str, assistant: str = "") -> int
               ).pack(side="right")
     root.mainloop()
     return 0
+
+
+def choice_window(title: str, text: str, pairs, problem: bool = False) -> str:
+    """One question with big full-width buttons; returns the chosen value.
+
+    ``pairs`` is [(value, label), ...], the first one the main button.
+    Closing the window without pressing anything is the last value - the
+    installer always puts its cancel / stop choice last, so a closed
+    window can never mean "yes".
+    """
+    root = tk.Tk()
+    root.title(title or "Techseba Bridge")
+    root.configure(bg=PAPER)
+    root.minsize(520, 0)
+    root.attributes("-topmost", True)
+    header(root, "আপনার নিজের PC, আপনার নিজের সহকারী — চাবি আপনার হাতেই।", 0)
+    tk.Label(root, text=text, bg=ERROR_BG if problem else PAPER,
+             fg=ERROR if problem else INK, wraplength=560, justify="left",
+             anchor="w", font=("TkDefaultFont", 11),
+             ).pack(fill="both", expand=True, padx=28, pady=(22, 10))
+    chosen = {"value": pairs[-1][0] if pairs else "cancel"}
+
+    def press(value):
+        chosen["value"] = value
+        root.destroy()
+
+    for number, (value, label) in enumerate(pairs):
+        main = number == 0
+        tk.Button(root, text=label, command=lambda v=value: press(v),
+                  bg=EMERALD if main else CARD,
+                  fg="white" if main else INK,
+                  activebackground=DARK if main else TINT,
+                  activeforeground="white" if main else INK,
+                  relief="flat" if main else "solid", borderwidth=1,
+                  font=("TkDefaultFont", 12, "bold" if main else "normal"),
+                  padx=18, pady=12,
+                  ).pack(fill="x", padx=28, pady=(4, 4))
+    tk.Frame(root, bg=PAPER, height=18).pack(fill="x")
+    root.mainloop()
+    return chosen["value"]
 
 
 def setup_form() -> int:
@@ -268,8 +320,8 @@ def setup_form() -> int:
     check("consent",
           "৪। আমি এই PC-র মালিক, আর আমি নিজে এই সেটআপ করছি",
           "আমার সহকারী আমার Tailscale নেটওয়ার্ক দিয়ে এই PC-র স্ক্রিন দেখতে, "
-          "মাউস-কিবোর্ড চালাতে আর ফাইল নিতে-দিতে পারবে। জানালা বন্ধ করলেই "
-          "বা Pause করলেই সঙ্গে সঙ্গে বন্ধ। "
+          "মাউস-কিবোর্ড চালাতে আর ফাইল নিতে-দিতে পারবে। App-এর ভেতর থেকে "
+          "Stop বা Pause করলেই সঙ্গে সঙ্গে বন্ধ। "
           "I own this PC and I am turning this on myself.",
           consent=True)
 
@@ -329,4 +381,14 @@ if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "--final":
         args = (sys.argv[2:] + ["", "", "", ""])[:4]
         raise SystemExit(final_window(*args))
+    if len(sys.argv) >= 3 and sys.argv[1] in ("--message", "--error"):
+        choice_window("Techseba Bridge", sys.argv[2],
+                      [("ok", "ঠিক আছে / OK")],
+                      problem=sys.argv[1] == "--error")
+        raise SystemExit(0)
+    if len(sys.argv) >= 6 and sys.argv[1] == "--question":
+        rest = sys.argv[4:]
+        buttons = [(rest[i], rest[i + 1]) for i in range(0, len(rest) - 1, 2)]
+        print(choice_window(sys.argv[2], sys.argv[3], buttons))
+        raise SystemExit(0)
     raise SystemExit(setup_form())

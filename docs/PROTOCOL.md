@@ -11,9 +11,13 @@ Default port: **8765**.
 
 ## Auth
 
-- Pairing: on first run (no token yet) or with `--pair`, the agent prints a
+- Pairing: on first run (no token yet), with `--pair`, or when the owner
+  presses "new pairing code" in the desktop app (0.4.0, through the local
+  control files below — never over this protocol), the agent opens a
   one-time pairing code like `K7QX-4M2P` (unambiguous alphabet, 10 minute
-  expiry, max 5 attempts, then pairing closes).
+  expiry, max 5 attempts, then pairing closes). Opening a code changes
+  nothing by itself; the old token dies only when somebody actually pairs
+  with the new code.
 - `POST /pair` `{"code": "K7QX-4M2P", "client_name": "Ido"}` →
   `{"token": "<64 hex chars>", "device": {...}}`. The agent stores only the
   SHA-256 hash of the token. Pairing again replaces the old token
@@ -27,7 +31,7 @@ Default port: **8765**.
 
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
-| GET | /info | | hostname, os, user, screen size, capabilities, commands_enabled |
+| GET | /info | | hostname, os, user, screen size, capabilities, `permissions` (0.4.0), commands_enabled |
 | GET | /screenshot | `?max_width=1600` optional | PNG bytes, headers X-Screen-Width/Height, X-Image-Width/Height, X-Screen-X/Y (virtual screen origin), X-Image-Origin-X/Y, plus X-Region-* on a region shot (see below) |
 | POST | /mouse/move | `{"x":int,"y":int}` | `{"ok":true}` |
 | POST | /mouse/click | `{"x":int,"y":int,"button":"left\|right\|middle","count":1}` | ok |
@@ -39,13 +43,98 @@ Default port: **8765**.
 | GET | /files | `?path=C:\Users\…` (default: home) | `{"path":…,"entries":[{"name","is_dir","size","modified"}]}` |
 | GET | /files/download | `?path=…` max 100 MB | raw bytes |
 | POST | /files/upload | `?path=…` raw body, max 100 MB, never overwrites unless `&overwrite=1` | ok |
-| POST | /command | `{"command":"…","timeout":60,"cwd":null}` | `{"exit_code","stdout","stderr"}` — **403 unless owner enabled commands in config** |
+| POST | /command | `{"command":"…","timeout":60,"cwd":null}` | `{"exit_code","stdout","stderr"}` — **403 unless the owner's commands switch is on** (see Permissions) |
 | GET | /log | `?lines=50` | recent audit entries |
 
 Errors: JSON `{"error":"message"}` with proper status (400/401/403/404/409/413/429/500,
 plus 501 when this machine's session honestly cannot do the thing — see Wayland below).
 An error may carry extra fields worth acting on (a 409 from `/ui/click`
-carries the `candidates`); clients should show them, not drop them.
+carries the `candidates`, a permission 403 carries `permission`);
+clients should show them, not drop them.
+
+## Permissions — the owner's four switches (0.4.0)
+
+The owner has four switches in the desktop app, and the agent — not the
+window — enforces them on every request. `GET /info` reports them as
+`"permissions": {"screen": bool, "input": bool, "files": bool,
+"commands": bool}` (additive in 0.4.0; `commands_enabled` stays, as it
+always was), and `capabilities` stops advertising what a switch turned
+off, so a client can be told plainly instead of finding out by failing.
+Read `/info` before assuming: a capability that is absent may be the
+owner's decision, not the machine's limit.
+
+| Switch | Default | `config.json` | Covers |
+|---|---|---|---|
+| `screen` | on | `allow_screen` | `/screenshot`, `/ui`, `/text`, `/screen/changes`, `/observe`, `/wait` |
+| `input` | on | `allow_input` | `/mouse/*`, `/keyboard/*`, `/open` |
+| `files` | on | `allow_files` | `/files`, `/files/download`, `/files/upload` |
+| `commands` | **off** | `allow_commands` | `/command` |
+
+Screen, input and files are on unless `config.json` says an explicit
+`false`, so a config written by an older version behaves exactly as it
+always has; commands keep the opposite, older rule (off unless the
+owner said yes, in the app, in `config.json`, or `--allow-commands` for
+one run — and a switch flipped in the app wins over how the run was
+started). Flipping a switch while the agent runs persists it first,
+then applies it at once, mid-batch included.
+
+A refused request is **403** with the switch named twice, once for a
+human and once for a program:
+
+```json
+{"error": "the owner has turned off screen access in Techseba Bridge",
+ "permission": "screen"}
+```
+
+(Commands say "commands are off; the owner can enable them…", because
+they are off by default and "turned off" would often be a small lie.)
+That `permission` field is how a client tells "the owner said no" from
+any other 403 without reading English. It is the owner talking, like
+PAUSED: do not retry around it, do not look for another endpoint that
+does the same thing — there deliberately isn't one. Say which switch
+is off and stop.
+
+Details worth knowing:
+
+- **`/ui/click` needs two switches, screen first.** Finding an element
+  by name reads the owner's screen, and even an id hands back that
+  element's name and place from the stored snapshot, so input alone
+  must not become a way to look with the screen switched off. With both
+  off, the 403 names `screen`. A click at plain x/y (`/mouse/click`, or
+  a batch step without id/name) looks at nothing, so input alone is
+  enough there.
+- **`/actions` is checked step by step**, not as a whole: input being
+  off does not stop a `wait`, `sleep` always runs, an element click
+  needs screen + input, and a step the owner has switched off comes
+  back as that step's `{"i":…,"ok":false,"status":403,…,
+  "permission":…}` — with `stop_on_error`, the batch stops there.
+- **`/health`, `/info`, `/pair` and `/log` answer to no switch.** A
+  client must always be able to be told what the owner turned off.
+  PAUSED is still the bigger switch: while paused everything except
+  `/health` and `/info` is 403 whatever the permissions say, and that
+  403 carries no `permission` field.
+- The check happens after auth and after the route is known to exist,
+  so an unpaired caller learns nothing and a typo is still a 404.
+
+### Local control is not part of this protocol
+
+The desktop app (0.4.0) starts and stops the agent, opens and closes
+pairing codes, revokes the client, flips these switches and saves the
+names through two small files in the state directory
+(`control-request.json` / `control-result.json`, plus `runtime.json`
+saying which agent is listening, written only after a real bind). That
+is deliberately **not** a network protocol and not a new port: nothing
+in this document can reach it, the file endpoints refuse the state
+directory, and only a program already running as the owner on the
+owner's own PC can write there. A client of this protocol sees only
+the results — `permissions` in `/info`, a 403, a pairing that no longer
+works. (Stale or oversized control requests are answered with an error
+and never run, results are written atomically and `0600` where the
+system supports it because one can carry a pairing code, and codes and
+tokens still never reach the audit log. The agent also gained
+`--quiet-banner`, for the app starting it without a terminal: no banner,
+so no pairing code in `agent.log`, just one line saying where it
+listens; the audit log is unchanged.)
 
 ## Token-efficient endpoints (0.3.0)
 
@@ -316,18 +405,26 @@ batch is never silently replayed, here or by the client.
 
 ## Safety rules baked in
 
-- Visible console window with a clear banner; Ctrl+C or closing it stops
-  access immediately. A `PAUSED` file in the state directory makes every
-  endpoint except health/info return 403 until removed — reading the
-  screen included, for the reason given above.
+- Visible to the owner: since 0.4.0 the desktop app window (state, who
+  is paired, the log in plain words, Pause/Stop), which starts the agent
+  without a console; run by hand, the agent still shows its banner and
+  Ctrl+C or closing that console stops access immediately. There is no
+  tray icon, so an agent the owner chose to keep running in the
+  background is checked on by reopening the app. A `PAUSED` file in the
+  state directory makes every endpoint except health/info return 403
+  until removed — reading the screen included, for the reason given
+  above.
 - Audit log (JSON lines) of every action: time, peer IP, action, outcome.
   Typed text is logged only as a character count. Tokens/codes never logged.
-- Commands are **off by default**; the owner enables them during install or
-  in `config.json` (`"allow_commands": true`).
+- Four permission switches, enforced here (see Permissions above).
+  Commands are **off by default**; the owner enables them in the app,
+  during install, or in `config.json` (`"allow_commands": true`).
 - The agent's own state directory (token hash, config) cannot be read or
   written through the file endpoints.
-- No hidden persistence: auto-start only if the owner answers yes in the
-  installer, as a normal visible Startup shortcut they can delete.
+- No hidden persistence: auto-start only if the owner said yes in the
+  installer or flipped the switch in the app, as a normal visible
+  Startup shortcut / autostart entry that opens the app window itself
+  (`--start`) — never a silent agent — and that the same switch removes.
 - Coordinates are absolute virtual-screen pixels. If a screenshot was
   downscaled, the client must scale click coordinates back using the
   headers: X-Image-Origin-* plus pixel x (captured size / image size),

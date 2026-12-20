@@ -7,6 +7,32 @@
 # browser, and give the pairing code to your assistant.  Nothing to set up
 # by hand: no VNC, no SSH key, no forwarder, no proxy, no port forwarding.
 #
+# One app afterwards, not a terminal
+# -----------------------------------
+# Setup leaves ONE icon, "Techseba Bridge" (the app in app/, copied
+# next to the agent): start, stop, pause, a new pairing code, permissions,
+# the log, autostart, updates and uninstall all live in that one window.
+# On Ubuntu that window is GTK (app/techseba_bridge_gtk.py), because
+# Tk 8.6 here cannot shape Bengali -- "করো" draws broken -- while
+# GTK/Pango can.  The Tk window stays as the fallback, and as the
+# setup form's when zenity is missing.
+# The old Start / Pair / Pause / Resume terminal shortcuts are not made any
+# more, and an earlier install's are removed by name - a black terminal is
+# no place to send an ordinary person.  The control script itself stays in
+# the install folder for anyone who wants it; nothing points at it.
+#
+# Who starts the agent at the end, and why it is this installer: success
+# here means PROVED - the agent wrote a pairing code after really binding
+# the port, and /health answered with our name and pairing open.  Only the
+# installer holds that code file, so only it can prove the code in the big
+# final window is real.  It starts the agent directly (no terminal window;
+# the agent's banner carries the code, so its output is never written to a
+# log), proves it, shows the code big with a Copy button, and when that
+# window closes it opens the app with --start.  The app recognises the
+# already-running agent (runtime.json / /health) and simply shows it -
+# --start means "make sure it is running", never "restart it", so the code
+# the owner just sent stays alive.
+#
 # No password in the form, on purpose
 # -----------------------------------
 # The bridge runs as you, in your own signed-in session, so remote access
@@ -64,11 +90,84 @@ markup_escape() {
     value="${value//&/&amp;}"; value="${value//</&lt;}"; value="${value//>/&gt;}"
     printf '%s' "$value"
 }
+# --------------------------------------------------------------------------
+# Windows, not terminal reading
+#
+# A terminal may sit behind this setup (sudo asks there, apt shows its
+# progress there), but every decision and every problem reaches the owner
+# in a window: zenity first (GTK, shapes Bengali properly), then the
+# tkinter windows in setup-form.py, and only with no display at all does
+# anything fall back to the terminal.
+# --------------------------------------------------------------------------
+
+has_display() { [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; }
+
+tk_windows_ready() {
+    has_display && [ -f "$SCRIPT_DIR/setup-form.py" ] \
+        && command -v python3 >/dev/null 2>&1 \
+        && python3 -c 'import tkinter' >/dev/null 2>&1
+}
+
+show_window() {   # $1 text  [$2=error] - one plain window, or nothing
+    has_display || return 1
+    if command -v zenity >/dev/null 2>&1; then
+        if [ "${2:-}" = error ]; then
+            zenity --error --no-markup --title="Techseba Bridge" --width=520 \
+                --text="$1" 2>/dev/null
+        else
+            zenity --info --no-markup --title="Techseba Bridge" --width=520 \
+                --ok-label="ঠিক আছে / OK" --text="$1" 2>/dev/null
+        fi
+        return 0
+    fi
+    if tk_windows_ready; then
+        if [ "${2:-}" = error ]; then
+            python3 "$SCRIPT_DIR/setup-form.py" --error "$1" 2>/dev/null
+        else
+            python3 "$SCRIPT_DIR/setup-form.py" --message "$1" 2>/dev/null
+        fi
+        return 0
+    fi
+    return 1
+}
+
+window_choice() {
+    # $1 title  $2 text  then VALUE LABEL pairs (2 or 3 choices, the
+    # cancel/stop one LAST) -> prints the chosen value; 1 = no window here.
+    # Zenity has OK, an optional extra button and Cancel, which is exactly
+    # that shape; the tkinter window takes the pairs as they are.
+    has_display || return 1
+    local title="$1" text="$2"; shift 2
+    local -a values=() labels=()
+    while [ $# -ge 2 ]; do values+=("$1"); labels+=("$2"); shift 2; done
+    [ "${#values[@]}" -ge 2 ] || return 1
+    if command -v zenity >/dev/null 2>&1; then
+        local last=$(( ${#values[@]} - 1 ))
+        local -a args=(--question --no-markup --width=560 --title="$title"
+            --ok-label="${labels[0]}" --cancel-label="${labels[$last]}"
+            --text="$text")
+        [ "${#values[@]}" -ge 3 ] && args+=(--extra-button="${labels[1]}")
+        local pressed status
+        pressed="$(zenity "${args[@]}" 2>/dev/null)"; status=$?
+        # An extra button prints its label; OK prints nothing and exits 0.
+        if [ -n "$pressed" ] && [ "${#values[@]}" -ge 3 ]; then echo "${values[1]}"
+        elif [ $status -eq 0 ]; then echo "${values[0]}"
+        else echo "${values[$last]}"; fi
+        return 0
+    fi
+    if tk_windows_ready; then
+        local -a pairs=() i
+        for i in "${!values[@]}"; do pairs+=("${values[$i]}" "${labels[$i]}"); done
+        python3 "$SCRIPT_DIR/setup-form.py" --question "$title" "$text" \
+            "${pairs[@]}" 2>/dev/null
+        return $?
+    fi
+    return 1
+}
+
 die() {
     printf '\n\033[31m%s\033[0m\n' "$1" >&2
-    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
-        zenity --error --no-markup --title="Techseba Bridge" --width=460 --text="$1" 2>/dev/null || true
-    fi
+    show_window "$1" error || true
     printf 'Press Enter to close. '
     read -r _ || true
     exit 1
@@ -249,28 +348,125 @@ Ubuntu-তে প্রথম user-টাই admin। সেই user দিয�
 terminal to ask in."
 }
 
+bengali_font_present() {
+    # Any font that can actually draw Bengali counts - the app window must
+    # never be a row of boxes.  Without fontconfig we cannot tell, and the
+    # light Noto package is a harmless thing to add.
+    command -v fc-list >/dev/null 2>&1 || return 1
+    [ -n "$(fc-list :lang=bn 2>/dev/null | head -n 1)" ]
+}
+
+gtk_window_present() {
+    # The real test, not a package name: can this python3 load GTK 3?
+    # No display is needed to ask, and nothing is opened.
+    python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' \
+        >/dev/null 2>&1
+}
+
 install_packages() {
     # Already-installed means no sudo at all: a second PC that is ready
     # should not be asked for a password just to prove a point.
     # xdotool and scrot go in even on Wayland, so logging in on Xorg later
     # just works, with no second setup.
+    # The window libraries are required, not niceties: an install
+    # without them would leave an icon that opens nothing.
+    # python3-gi + gir1.2-gtk-3.0 are the Ubuntu window itself (GTK,
+    # the one that shapes Bengali properly -- Tk 8.6 on Linux draws
+    # "করো" broken, and broken Bengali in a Bengali-first window is
+    # not acceptable).  python3-tk stays too, on purpose: the setup
+    # form falls back to tkinter when zenity is missing, and the app
+    # falls back to its Tk window if GTK ever breaks.  If this PC's
+    # python3 can already import a library, whatever provided it is
+    # fine and its package is not demanded.
     local want="python3 xdotool scrot gnome-screenshot xdg-utils
                 x11-xserver-utils curl ca-certificates xclip wl-clipboard"
+    if ! gtk_window_present; then
+        want="$want python3-gi gir1.2-gtk-3.0"
+    fi
+    if ! python3 -c 'import tkinter' >/dev/null 2>&1; then
+        want="$want python3-tk"
+    fi
     local missing="" pkg
     for pkg in $want; do
         dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null \
             | grep -q 'install ok installed' || missing="$missing $pkg"
     done
-    if [ -z "$missing" ]; then
+    # fonts-noto-core, the light one (fonts-noto is the whole shelf), and
+    # only when no Bengali font is here at all.  Optional on purpose: a
+    # font must never be the thing that stops a setup.
+    local font_missing=""
+    bengali_font_present || font_missing="fonts-noto-core"
+
+    if [ -z "$missing" ] && [ -z "$font_missing" ]; then
         note "দরকারি প্যাকেজ সব আগেই বসানো আছে — sudo লাগল না।"
         return 0
     fi
-    note "বসাতে হবে:$missing"
+    note "বসাতে হবে:${missing:- (কিছু না)}${font_missing:+ আর বাংলা ফন্ট ($font_missing)}"
+
+    # Said in a window before any password is asked, so the terminal
+    # behind this is never a surprise: what will be installed, and that
+    # Ubuntu itself will ask, there, for this one job.
+    local choice
+    if choice="$(window_choice "Techseba Bridge - দরকারি জিনিস" \
+"Bridge-এর app জানালাটার জন্য এই জিনিসগুলো বসাতে হবে:
+${missing:-  (মূল প্যাকেজ সব আগেই আছে)}${font_missing:+
+  $font_missing — বাংলা লেখা যেন বাক্স বাক্স না দেখায়}
+
+এর মধ্যে GTK (python3-gi) হলো জানালাটা নিজে — ওতেই বাংলা অক্ষর
+ঠিকমতো জোড়া লাগে, ভাঙা দেখায় না। সবই Ubuntu-র নিজের সাধারণ প্যাকেজ। বসানোর সময় Ubuntu নিজেই
+পেছনের terminal জানালায় sudo পাসওয়ার্ড চাইবে — শুধু এই কাজটার
+জন্য, আর আমরা ওটা দেখি না, রাখিও না। কয়েক মিনিট লাগতে পারে।
+
+Ubuntu will ask for your sudo password in the terminal behind this,
+for these packages only." \
+            ok "বসাও / Install" cancel "বাতিল / Cancel")"; then
+        if [ "$choice" != ok ]; then
+            if [ -z "$missing" ]; then
+                # Only the font was missing: saying no to a font is not
+                # saying no to the bridge.
+                note "ফন্ট ছাড়াই এগোচ্ছি — আপনার সিদ্ধান্ত।"
+                return 0
+            fi
+            die "বাতিল। কিছুই বসানো হয়নি, Bridge-ও নয়।
+পরে আবার চালালেই সেটআপ আবার শুরু হবে। / Cancelled, nothing installed."
+        fi
+    fi
+
     ensure_sudo
     sudo apt-get update
-    # shellcheck disable=SC2086  # $missing is a plain package list we built
-    apt_install $missing \
-        || die "প্যাকেজ বসাতে গিয়ে apt আটকে গেল। উপরের বার্তাটা দেখুন; Internet ঠিক থাকলে আবার চালান।"
+    if [ -n "$missing" ]; then
+        # shellcheck disable=SC2086  # $missing is a plain package list we built
+        apt_install $missing \
+            || die "প্যাকেজ বসাতে গিয়ে apt আটকে গেল। পেছনের terminal-এর বার্তাটা দেখুন; Internet ঠিক থাকলে আবার চালান।
+/ apt could not install the packages. Check the internet and run this again."
+    fi
+    if [ -n "$font_missing" ]; then
+        if apt_install "$font_missing"; then
+            note "বাংলা ফন্ট বসেছে ($font_missing)।"
+        else
+            # Not fatal, and said plainly rather than hidden.
+            note "বাংলা ফন্টটা বসানো গেল না — সেটআপ তবু চলবে।"
+            show_window "বাংলা ফন্ট ($font_missing) বসানো গেল না, তবে সেটআপ আটকাচ্ছে না।
+
+App-এর জানালায় বাংলা লেখা বাক্স বাক্স দেখালে পরে নিজে বসিয়ে নিন:
+  sudo apt install fonts-noto-core
+ইংরেজিতে সবই চলবে। / The Bengali font could not be installed; setup continues." || true
+        fi
+    fi
+    # The app IS the product now, so prove its window libraries are
+    # really here instead of leaving an icon that opens nothing -- or,
+    # worse, one that opens with broken Bengali because GTK quietly
+    # never arrived and the Tk fallback took over.
+    gtk_window_present \
+        || die "python3-gi বসার পরও GTK জানালা পাওয়া যাচ্ছে না। GTK ছাড়া Ubuntu-তে বাংলা ভাঙা দেখাত, তাই অর্ধেক সেটআপ রেখে যাচ্ছি না।
+
+Terminal-এ নিজে দেখুন:  sudo apt install python3-gi gir1.2-gtk-3.0
+তারপর installer আবার চালান। / GTK is still missing after installing python3-gi."
+    python3 -c 'import tkinter' >/dev/null 2>&1 \
+        || die "python3-tk বসার পরও Tkinter পাওয়া যাচ্ছে না, তাই Bridge-এর app জানালা খুলত না — অর্ধেক সেটআপ রেখে যাচ্ছি না।
+
+Terminal-এ নিজে দেখুন:  sudo apt install python3-tk
+তারপর installer আবার চালান। / Tkinter is still missing after installing python3-tk."
 }
 
 apt_install() {
@@ -326,6 +522,21 @@ connect_tailscale() {
     local ip
     if ip="$(tailscale_ip)"; then note "আগে থেকেই connected: $ip" >&2; printf '%s' "$ip"; return 0; fi
 
+    # Said in a window first (this function's stdout is the IP, and the
+    # window prints nothing), so a browser opening by itself is expected,
+    # not alarming - and the same-account point is read before it matters.
+    show_window "ধাপ ২ / ৩ — Tailscale
+
+এবার Tailscale-এর লগইন পেজ আপনার browser-এ খুলবে। একই অ্যাকাউন্টে
+লগইন করুন, যেটাতে আপনার সহকারী আছে — অন্য অ্যাকাউন্ট হলে সহকারী
+এই PC দেখতেই পাবে না।
+
+লগইনটা Tailscale-এর নিজের পেজে; ওই পাসওয়ার্ড আমরা দেখি না।
+Ubuntu sudo পাসওয়ার্ড চাইলে পেছনের terminal-এ চাইবে।
+
+Sign in to Tailscale in your browser, with the SAME account your
+assistant is on." || true
+
     ensure_sudo
     sudo systemctl enable --now tailscaled >/dev/null 2>&1 || true
 
@@ -364,21 +575,46 @@ connect_tailscale() {
 # Shortcuts, power, firewall
 # --------------------------------------------------------------------------
 
-make_desktop_file() {   # $1 path  $2 name  $3 comment  $4 action  $5 terminal
+make_app_desktop_file() {   # $1 path  $2 comment  [$3=--start]
+    # The one icon.  Terminal=false, because the app is a real window and
+    # a black terminal behind it only frightens people; the icon is a
+    # system icon name (network-workgroup, in every freedesktop theme),
+    # never a file we pretend to ship.  Install folder, state folder and
+    # port are written in, so a PC that moved off 8765 opens the app on
+    # the port everything else uses.  Paths are quoted for a home folder
+    # with a space in it.
     cat > "$1" <<EOF
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=$2
-Comment=$3
-Exec=$INSTALL_DIR/techseba-bridge-control.sh $4 --port $PORT
+Name=Techseba Bridge
+Comment=$2
+Exec=python3 "$INSTALL_DIR/techseba_bridge_app.py" --install-dir "$INSTALL_DIR" --state-dir "$STATE_DIR" --port $PORT${3:+ $3}
 Icon=network-workgroup
-Terminal=$5
+Terminal=false
 Categories=Network;Utility;
 EOF
     chmod +x "$1"
     # GNOME wants a desktop file trusted before it will run on double-click.
     gio set "$1" metadata::trusted true >/dev/null 2>&1 || true
+}
+
+remove_old_terminal_shortcuts() {   # $1 desktop dir
+    # An earlier install's Start / Pair / Pause / Resume, ours by exact
+    # name only - nothing else on the desktop is touched.  Leaving them
+    # would leave two ways in, one of them a terminal, and the owner
+    # wondering which is real.
+    local action removed=""
+    for action in start pair pause resume; do
+        if [ -f "$1/techseba-bridge-$action.desktop" ] \
+           || [ -f "$HOME/.local/share/applications/techseba-bridge-$action.desktop" ]; then
+            removed="$removed $action"
+        fi
+        rm -f "$1/techseba-bridge-$action.desktop" \
+              "$HOME/.local/share/applications/techseba-bridge-$action.desktop"
+    done
+    [ -n "$removed" ] && note "আগের terminal shortcut সরানো হলো:$removed — এখন একটাই app।"
+    return 0
 }
 
 keep_awake() {
@@ -430,16 +666,62 @@ PY
     note "ufw: শুধু tailscale0 দিয়ে $PORT পোর্ট খোলা। বাইরে থেকে নয়।"
 }
 
-open_terminal() {   # runs a command in a new, visible terminal window
-    if command -v gnome-terminal >/dev/null 2>&1; then
-        gnome-terminal --title="Techseba Bridge" -- "$@" &
-    elif command -v x-terminal-emulator >/dev/null 2>&1; then
-        x-terminal-emulator -e "$@" &
-    elif command -v xterm >/dev/null 2>&1; then
-        xterm -T "Techseba Bridge" -e "$@" &
+run_detached() {   # $1 stderr file, rest = command; prints the PID
+    # Its own session, no terminal, and it outlives this installer - the
+    # bridge must not die because setup closed.  Stdout goes nowhere on
+    # purpose: the agent's banner carries the pairing code, and a code in
+    # a log file is a code left lying around.  Stderr goes to a temporary
+    # file the caller reads only if the start fails, then deletes.
+    local errors="$1"; shift
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$@" >/dev/null 2>"$errors" < /dev/null &
     else
-        return 1
+        nohup "$@" >/dev/null 2>"$errors" < /dev/null &
     fi
+    echo $!
+}
+
+error_tail() {   # $1 file -> its last few lines, or nothing
+    [ -s "$1" ] && tail -n 8 "$1" 2>/dev/null
+    return 0
+}
+
+open_bridge_app() {
+    # The app window, with --start: "make sure the bridge is running, then
+    # show it".  The agent this installer just proved is recognised, not
+    # restarted, so the pairing code stays alive.  Checked, not hoped: a
+    # window that died in its first seconds is said plainly, with why.
+    if ! has_display; then
+        note "এই session-এ পর্দা নেই, তাই app-এর জানালা খুললাম না।"
+        note "Desktop-এ লগইন করে \"Techseba Bridge\" আইকনে চাপ দিলেই খুলবে।"
+        return 0
+    fi
+    local errors pid
+    errors="$(mktemp "${TMPDIR:-/tmp}/techseba-bridge-app-XXXXXX")"
+    pid="$(run_detached "$errors" python3 "$INSTALL_DIR/techseba_bridge_app.py" \
+        --install-dir "$INSTALL_DIR" --state-dir "$STATE_DIR" \
+        --port "$PORT" --start)"
+    sleep 2
+    if kill -0 "$pid" 2>/dev/null \
+       || pgrep -f "$INSTALL_DIR/techseba_bridge_app.py" >/dev/null 2>&1; then
+        # Ours, or an app window that was already open and took this over.
+        rm -f "$errors"
+        note "Techseba Bridge app খুলেছে। এরপর থেকে সব ওই জানালাতেই।"
+        return 0
+    fi
+    local why; why="$(error_tail "$errors")"; rm -f "$errors"
+    show_window "Bridge চলছে, কিন্তু app-এর জানালাটা খুলল না।
+
+ভয় নেই: Bridge চালু আছে বলে প্রমাণ পাওয়া গেছে, আর কোডটা আপনি
+পেয়েছেন — সহকারী জোড়া লাগাতে পারবে। শুধু জানালাটা আসেনি।
+
+Desktop-এর \"Techseba Bridge\" আইকনে আবার চাপ দিয়ে দেখুন।
+তবু না খুললে installer-টা আবার চালান; কিছু হারাবে না।
+${why:+
+যা বলল:
+$why}
+The bridge is proved running; only its window did not open." error || true
+    note "App জানালা খুলল না; Bridge তবু চলছে।"
     return 0
 }
 
@@ -533,20 +815,18 @@ PY
 }
 
 ask_port_choice() {   # $1 message  $2 free port (may be empty) -> retry/other/cancel
-    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
-        local -a args=(--question --no-markup --width=560
-            --title="Techseba Bridge - port দখল / Port in use"
-            --ok-label="আবার চেষ্টা / Retry" --cancel-label="বাতিল / Cancel"
-            --text="$1")
-        [ -n "$2" ] && args+=(--extra-button="অন্য ফাঁকা port $2 / Use port $2")
-        local pressed status
-        pressed="$(zenity "${args[@]}" 2>/dev/null)"; status=$?
-        # An extra button prints its label; OK prints nothing and exits 0.
-        if [ -n "$pressed" ]; then echo other
-        elif [ $status -eq 0 ]; then echo retry
-        else echo cancel; fi
-        return 0
+    local choice
+    if [ -n "$2" ]; then
+        choice="$(window_choice "Techseba Bridge - port দখল / Port in use" "$1" \
+            retry "আবার চেষ্টা / Retry" \
+            other "অন্য ফাঁকা port $2 / Use port $2" \
+            cancel "বাতিল / Cancel")" && { echo "$choice"; return 0; }
+    else
+        choice="$(window_choice "Techseba Bridge - port দখল / Port in use" "$1" \
+            retry "আবার চেষ্টা / Retry" \
+            cancel "বাতিল / Cancel")" && { echo "$choice"; return 0; }
     fi
+    # No display at all: the terminal is the only place left.
     local answer=""
     printf '\n%s\n\n' "$1" >&2
     echo "  ১ / 1) আবার চেষ্টা (Retry)" >&2
@@ -593,9 +873,9 @@ resolve_port() {   # uses $IP, may change $PORT; 1 = the owner cancelled
             free=""
             message="Techseba Bridge আগে থেকেই চলছে (port $PORT)।
 
-নতুন করে সেটআপ করতে হলে আগে bridge-এর খোলা জানালাটা বন্ধ করুন,
-তারপর \"আবার চেষ্টা\" চাপুন। একই PC-তে দুটো Bridge একসাথে চালানো
-নিরাপদ নয়, তাই অন্য port-এ দ্বিতীয়টা খুলছি না।
+নতুন করে সেটআপ করতে হলে আগে Techseba Bridge app-এর ভেতর থেকে
+Stop করুন, তারপর \"আবার চেষ্টা\" চাপুন। একই PC-তে দুটো Bridge
+একসাথে চালানো নিরাপদ নয়, তাই অন্য port-এ দ্বিতীয়টা খুলছি না।
 
 Bridge যেমন চলছে তেমনই রাখতে চাইলে বাতিল করুন — কিছুই বদলাবে না।"
         else
@@ -637,7 +917,8 @@ show_final() {   # $1 name  $2 ip  $3 code - only ever called once both are prov
     echo "    Address      : $address"
     echo "    Pairing code : $3      (১০ মিনিট, একবারই কাজ করবে)"
     echo
-    echo "    Bridge-এর জানালাটা খোলা রাখুন — বন্ধ করলেই ঢোকা বন্ধ।"
+    echo "    কোডটা পাঠিয়ে জানালাটা বন্ধ করলেই Techseba Bridge app খুলবে।"
+    echo "    এরপর সব ওই একটা app-এই — থামাতে ভেতর থেকে Stop বা Pause।"
     echo "  ============================================================"
     echo
 
@@ -660,7 +941,9 @@ Address (IP আর port, দুটোই লাগবে)
 Pairing code (১০ মিনিট, একবারই কাজ করবে)
 <span size='xx-large'><b>$3</b></span>
 
-Bridge-এর জানালাটা খোলা রাখুন — ওটা বন্ধ করলেই সহকারীর ঢোকা বন্ধ।" 2>/dev/null)"
+কোডটা পাঠিয়ে এই জানালা বন্ধ করলেই Techseba Bridge app-টা খুলবে।
+এরপর থেকে সব ওই একটা app-এই — চালু, বন্ধ, Pause, নতুন কোড।
+থামাতে চাইলে app-এর ভেতর থেকে Stop বা Pause করুন।" 2>/dev/null)"
         if [ -n "$pressed" ]; then
             if command -v wl-copy >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-}" ]; then
                 printf '%s' "$text" | wl-copy
@@ -697,6 +980,63 @@ if [ "$SESSION" = wayland ]; then
     echo "  পুরোটা চাইলে: লগআউট করে লগইনের পর্দায় গিয়ার আইকনে চেপে"
     echo "  \"Ubuntu on Xorg\" বেছে লগইন করুন। আমি জোর করে বদলাব না।"
     echo "  সেটআপটা এখনই করে রাখা যায়; Xorg-এ গেলেই পুরোটা চলবে।"
+    # In a window too: this decides what the assistant will be able to
+    # do, so it must not be a paragraph in a terminal nobody read.
+    show_window "সৎ কথা আগে: এই session-টা Wayland।
+
+Wayland-এ একটা প্রোগ্রাম আরেকটাতে মাউস-কিবোর্ড পাঠাতে পারে না —
+ওটা ইচ্ছে করেই এমন। তাই সহকারী স্ক্রিন দেখতে, ফাইল নিতে-দিতে আর
+জিনিস খুলতে পারবে, কিন্তু ক্লিক বা টাইপ করতে পারবে না।
+
+পুরোটা চাইলে: লগআউট করে লগইনের পর্দায় গিয়ার আইকনে চেপে
+\"Ubuntu on Xorg\" বেছে লগইন করুন। আমি জোর করে বদলাব না।
+সেটআপটা এখনই করে রাখা যায়; Xorg-এ গেলেই পুরোটা চলবে, সেটআপ
+আবার লাগবে না।" || true
+fi
+
+# Before the form, not after it: nobody should fill in a form and only
+# then be told a file is missing.  The agent and the app window, found the
+# same three ways (the repo folder, flat beside the installer, or under
+# it), and both are required - the app expects the agent beside it in the
+# install folder, and an agent without its window is the terminal days
+# this version exists to end.
+AGENT_SOURCE=""
+for place in "$SCRIPT_DIR/../agent/techseba_bridge_agent.py" \
+             "$SCRIPT_DIR/techseba_bridge_agent.py" \
+             "$SCRIPT_DIR/agent/techseba_bridge_agent.py"; do
+    [ -f "$place" ] && { AGENT_SOURCE="$place"; break; }
+done
+[ -n "$AGENT_SOURCE" ] || die "Agent পাওয়া যাচ্ছে না (agent/techseba_bridge_agent.py)।
+পুরো Techseba Bridge ফোল্ডারটা খুলে তার ভেতর থেকে installer চালান।"
+
+APP_SOURCE=""
+for place in "$SCRIPT_DIR/../app/techseba_bridge_app.py" \
+             "$SCRIPT_DIR/techseba_bridge_app.py" \
+             "$SCRIPT_DIR/app/techseba_bridge_app.py"; do
+    [ -f "$place" ] && { APP_SOURCE="$place"; break; }
+done
+[ -n "$APP_SOURCE" ] || die "App-এর জানালাটা পাওয়া যাচ্ছে না (app/techseba_bridge_app.py)।
+
+জানালা ছাড়া Bridge বসিয়ে দিচ্ছি না — তাহলে চালু-বন্ধের জায়গাই
+থাকত না। পুরো Techseba Bridge ফোল্ডারটা খুলে তার ভেতর থেকে
+installer চালান। / The app window is missing; unzip the whole folder."
+
+# The GTK window lives beside the app file, always: the app imports it
+# from its own folder, and without it Ubuntu would fall back to Tk and
+# its broken Bengali.  Required, not optional, for the same reason.
+GTK_SOURCE="$(dirname "$APP_SOURCE")/techseba_bridge_gtk.py"
+[ -f "$GTK_SOURCE" ] || die "GTK জানালাটা পাওয়া যাচ্ছে না (app/techseba_bridge_gtk.py)।
+
+ওটা ছাড়া Ubuntu-তে বাংলা ভাঙা দেখাত, তাই বসিয়ে দিচ্ছি না। পুরো
+Techseba Bridge ফোল্ডারটা খুলে তার ভেতর থেকে installer চালান।
+/ The GTK window is missing; unzip the whole folder."
+
+# No pretend features: an agent without a Linux backend would show a test
+# screen and quietly do nothing, and the owner would be the last to know.
+if ! grep -q 'xdotool' "$AGENT_SOURCE"; then
+    die "এই agent-টাতে Linux-এর স্ক্রিন-মাউস-কিবোর্ড এখনো নেই, তাই আমি বসাচ্ছি না।
+ভুয়া জিনিস বসিয়ে \"হয়ে গেছে\" বলা যাবে না। নতুন সংস্করণ নিয়ে আবার চালান।
+/ This agent build has no Linux backend yet; refusing to install a pretend one."
 fi
 
 if ! show_form; then
@@ -724,25 +1064,24 @@ if [ "$USER_NAME" != "${USER:-}" ]; then
     note "session-এই চলবে। sudo লাগলে Ubuntu ${USER:-}-এর পাসওয়ার্ডই চাইবে।"
 fi
 
-AGENT_SOURCE=""
-for place in "$SCRIPT_DIR/../agent/techseba_bridge_agent.py" \
-             "$SCRIPT_DIR/techseba_bridge_agent.py" \
-             "$SCRIPT_DIR/agent/techseba_bridge_agent.py"; do
-    [ -f "$place" ] && { AGENT_SOURCE="$place"; break; }
-done
-[ -n "$AGENT_SOURCE" ] || die "Agent পাওয়া যাচ্ছে না (agent/techseba_bridge_agent.py)।
-পুরো Techseba Bridge ফোল্ডারটা খুলে তার ভেতর থেকে installer চালান।"
-
-# No pretend features: an agent without a Linux backend would show a test
-# screen and quietly do nothing, and the owner would be the last to know.
-if ! grep -q 'xdotool' "$AGENT_SOURCE"; then
-    die "এই agent-টাতে Linux-এর স্ক্রিন-মাউস-কিবোর্ড এখনো নেই, তাই আমি বসাচ্ছি না।
-ভুয়া জিনিস বসিয়ে \"হয়ে গেছে\" বলা যাবে না। নতুন সংস্করণ নিয়ে আবার চালান।
-/ This agent build has no Linux backend yet; refusing to install a pretend one."
-fi
-
-step "দরকারি প্যাকেজ (python3, xdotool, scrot...)"
+step "দরকারি প্যাকেজ (python3, বাংলা ঠিক রাখতে GTK জানালা, xdotool, scrot...)"
 install_packages
+
+# All three files really are Python this PC can read, checked now that python3
+# is certainly here - not discovered at the end, after everything else.
+# compile() in memory only: nothing is run and no __pycache__ is left in
+# the owner's downloaded folder.
+if ! python3 - "$AGENT_SOURCE" "$APP_SOURCE" "$GTK_SOURCE" <<'PY' 2>/dev/null
+import pathlib, sys
+for name in sys.argv[1:]:
+    compile(pathlib.Path(name).read_text(encoding="utf-8"), name, "exec")
+PY
+then
+    die "Bridge-এর ফাইলের একটা এই PC-র Python পড়তে পারছে না — ফোল্ডারটা অর্ধেক নামানো বা পুরোনো হতে পারে।
+
+Techseba Bridge আবার নামিয়ে পুরো ফোল্ডারটা খুলে installer চালান।
+কিছুই বসানো হয়নি। / A Bridge file does not parse; download it again."
+fi
 
 step "ধাপ ২ / ৩ — Tailscale (আপনার নিজের নেটওয়ার্ক — PC-টা internet-এ খোলা নয়)"
 install_tailscale
@@ -762,9 +1101,16 @@ if ! resolve_port; then
 fi
 note "Port $PORT ফাঁকা আছে।"
 
-step "Bridge কপি আর আপনার পছন্দগুলো"
+step "Bridge আর তার app জানালা কপি, আর আপনার পছন্দগুলো"
 mkdir -p "$INSTALL_DIR" "$STATE_DIR"
 cp "$AGENT_SOURCE" "$INSTALL_DIR/techseba_bridge_agent.py"
+# Beside the agent, which is where the app looks for it - and the
+# uninstaller beside both, which is where the app's Uninstall button
+# looks.  The control script stays for anyone who wants a terminal;
+# no shortcut points at it any more.
+cp "$APP_SOURCE" "$INSTALL_DIR/techseba_bridge_app.py"
+# Beside the app, which is the only place it looks for its GTK window.
+cp "$GTK_SOURCE" "$INSTALL_DIR/techseba_bridge_gtk.py"
 cp "$SCRIPT_DIR/techseba-bridge-control.sh" "$INSTALL_DIR/"
 chmod +x "$INSTALL_DIR/techseba-bridge-control.sh"
 for extra in uninstall-ubuntu.sh setup-form.py; do
@@ -809,30 +1155,25 @@ if [ "$KEEP_AWAKE" = yes ]; then
     POWER_BEFORE="$(keep_awake)"
 fi
 
-step "Desktop shortcut"
+step "একটাই আইকন — Techseba Bridge app"
 DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
 mkdir -p "$DESKTOP_DIR" "$HOME/.local/share/applications"
-for spec in \
-    "start|Techseba Bridge - Start|Bridge চালু করুন (জানালা বন্ধ করলেই বন্ধ)|true" \
-    "pair|Techseba Bridge - Pair|নতুন pairing code (আগেরটা বাতিল)|true" \
-    "pause|Techseba Bridge - Pause|সঙ্গে সঙ্গে বন্ধ করুন|false" \
-    "resume|Techseba Bridge - Resume|আবার চালু করুন|false"
-do
-    action="${spec%%|*}"; rest="${spec#*|}"
-    name="${rest%%|*}"; rest="${rest#*|}"
-    comment="${rest%%|*}"; terminal="${rest#*|}"
-    make_desktop_file "$DESKTOP_DIR/techseba-bridge-$action.desktop" \
-        "$name" "$comment" "$action" "$terminal"
-    cp "$DESKTOP_DIR/techseba-bridge-$action.desktop" "$HOME/.local/share/applications/"
-done
-note "Start / Pair / Pause / Resume desktop-এ আছে।"
+remove_old_terminal_shortcuts "$DESKTOP_DIR"
+make_app_desktop_file "$DESKTOP_DIR/techseba-bridge.desktop" \
+    "আপনার নিজের PC, আপনার নিজের সহকারী — চালু, বন্ধ, Pause, নতুন কোড, সব এক জানালায়"
+cp "$DESKTOP_DIR/techseba-bridge.desktop" "$HOME/.local/share/applications/"
+chmod +x "$HOME/.local/share/applications/techseba-bridge.desktop"
+note "Desktop আর app তালিকায় একটাই \"Techseba Bridge\"। Terminal-এর কোনো shortcut নেই।"
 
 AUTOSTART_FILE="$HOME/.config/autostart/techseba-bridge.desktop"
 if [ "$AUTO_START" = yes ]; then
     mkdir -p "$HOME/.config/autostart"
-    make_desktop_file "$AUTOSTART_FILE" "Techseba Bridge" \
-        "লগইন করলে নিজে শুরু হয়, কারণ মালিক চেয়েছেন" start true
-    note "লগইন করলে নিজে শুরু হবে, চোখের সামনেই: $AUTOSTART_FILE"
+    # The app itself, with --start: the bridge comes up AND its window is
+    # there to be seen, with Stop in it.  Never a silent agent, and never
+    # a terminal.
+    make_app_desktop_file "$AUTOSTART_FILE" \
+        "লগইন করলে নিজে শুরু হয়, কারণ মালিক চেয়েছেন" --start
+    note "লগইন করলে app-এর জানালা নিজে খুলবে, Bridge চালু অবস্থায়: $AUTOSTART_FILE"
 elif [ -f "$AUTOSTART_FILE" ]; then
     rm -f "$AUTOSTART_FILE"
     note "আগের autostart সরিয়ে দেওয়া হলো (আপনি হ্যাঁ বলেননি)।"
@@ -863,24 +1204,57 @@ record = {
     "keep_awake": os.environ["KEEP_AWAKE"] == "yes",
     "power_before": power,
     "session_at_install": os.environ["SESSION"],
+    # One window, not four terminal shortcuts (v0.4.0 onwards).
+    "app": "techseba_bridge_app.py",
 }
 path = pathlib.Path(os.environ["INSTALL_DIR"]) / "install.json"
 path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 PY
 
 step "ধাপ ৩ / ৩ — Bridge চালু করে pairing code আনা"
-# The agent writes this file itself, only after it is really listening -
-# never scraped from its window, which is how a failed start once turned
-# into a blank code and a cheerful "done".
-CODE_FILE="$(mktemp "${TMPDIR:-/tmp}/techseba-bridge-code-XXXXXX")"
-BRIDGE_PID=""
-if ! open_terminal "$INSTALL_DIR/techseba-bridge-control.sh" pair \
-        --port "$PORT" --code-file "$CODE_FILE"; then
-    note "নতুন terminal খুলতে পারলাম না; bridge এই জানালাতেই চলবে।"
-    "$INSTALL_DIR/techseba-bridge-control.sh" pair \
-        --port "$PORT" --code-file "$CODE_FILE" &
-    BRIDGE_PID=$!
+
+# A PAUSED file from before would let the agent start and even hand us a
+# code, while refusing the pairing itself - a "proved" setup whose code
+# does not work.  The owner's switch, so the owner decides, in a window.
+if [ -f "$STATE_DIR/PAUSED" ]; then
+    PAUSE_CHOICE=""
+    PAUSE_CHOICE="$(window_choice "Techseba Bridge - বন্ধ করা আছে" \
+"এই PC-তে Bridge আগে থেকে Pause করা আছে।
+
+Pause থাকলে নতুন কোড এলেও সহকারী জোড়া লাগাতে পারবে না —
+তাই চুপিচুপি খুলে দিচ্ছি না, আবার কাজ না করা কোডও দিচ্ছি না।
+
+Pause তুলে সেটআপ শেষ করব? না বললে ফাইল আর আইকন যেমন বসেছে
+তেমনই থাকবে, পরে app-এর ভেতর থেকে নিজে চালু করতে পারবেন।
+
+The bridge is paused from before. Lift the pause and finish?" \
+        resume "Pause তুলে চালু করো" cancel "এখন থাক / Stop here")" || PAUSE_CHOICE=""
+    if [ -z "$PAUSE_CHOICE" ]; then
+        printf 'Bridge Pause করা আছে। Pause তুলে চালু করব? [y/N] '
+        read -r answer || answer=""
+        case "$answer" in y|Y|yes|Yes|হ্যাঁ) PAUSE_CHOICE=resume ;; *) PAUSE_CHOICE=cancel ;; esac
+    fi
+    if [ "$PAUSE_CHOICE" != resume ]; then
+        echo
+        echo "  ঠিক আছে — Bridge Pause-ই থাকল, কোনো কোড তৈরি হয়নি।"
+        echo "  \"Techseba Bridge\" আইকনটা বসানো আছে; যখন চাইবেন ওখান থেকেই চালু করুন।"
+        exit 0
+    fi
+    rm -f "$STATE_DIR/PAUSED"
+    note "Pause তোলা হলো, আপনার কথায়।"
 fi
+
+# Started here, directly, with no terminal window - see the top of this
+# file for why the installer and not the app: only this code file, which
+# the agent writes itself after it is really listening, can prove the
+# code in the final window.  Never scraped from anywhere, which is how a
+# failed start once turned into a blank code and a cheerful "done".
+CODE_FILE="$(mktemp "${TMPDIR:-/tmp}/techseba-bridge-code-XXXXXX")"
+AGENT_ERRORS="$(mktemp "${TMPDIR:-/tmp}/techseba-bridge-agent-XXXXXX")"
+BRIDGE_PID="$(run_detached "$AGENT_ERRORS" python3 -u \
+    "$INSTALL_DIR/techseba_bridge_agent.py" \
+    --port "$PORT" --pair --code-file "$CODE_FILE")"
+note "Bridge চালু করছি (port $PORT) — terminal জানালা ছাড়া, প্রমাণের অপেক্ষায়..."
 
 CODE=""; PROVEN=no
 for attempt in $(seq 1 120); do          # about a minute
@@ -893,20 +1267,30 @@ for attempt in $(seq 1 120); do          # about a minute
             break
         fi
     fi
+    # Died already?  Then a minute of hoping helps nobody; its own words
+    # are in the error file and go into the window below.
+    kill -0 "$BRIDGE_PID" 2>/dev/null || break
     sleep 0.5
 done
 rm -f "$CODE_FILE"
 
 if [ "$PROVEN" != yes ]; then
+    WHY="$(error_tail "$AGENT_ERRORS")"; rm -f "$AGENT_ERRORS"
     die "সেটআপ শেষ হয়নি — Bridge চালু হয়েছে বলে প্রমাণ পাইনি, তাই কোনো কোডও দেখাচ্ছি না।
 
-Bridge-এর জানালাটায় কী লেখা আছে দেখুন: port অন্য কেউ নিয়ে নিয়েছে,
-নাকি Tailscale ছুটে গেছে, ওখানেই বলা থাকবে।
-ফাইল আর shortcut বসানো আছে, installer আবার চালানো নিরাপদ —
-port দখল থাকলে এবার অন্য ফাঁকা port বাছতে দেবে।
+Tailscale Connected আছে কিনা দেখুন, আর port $PORT এর মধ্যে অন্য
+কিছু নিয়ে নিয়েছে কিনা। ফাইল আর আইকন বসানো আছে, installer আবার
+চালানো নিরাপদ — port দখল থাকলে এবার অন্য ফাঁকা port বাছতে দেবে।
+${WHY:+
+Bridge যা বলল:
+$WHY}
 / Setup did not finish: the bridge could not be proven running, so no code."
 fi
+rm -f "$AGENT_ERRORS"
+note "প্রমাণ পাওয়া গেছে: কোড এসেছে, আর /health বলছে Bridge চলছে, জোড়া খোলা।"
 
+# The code first, in its own big window with Copy - it exists nowhere else,
+# so the app must not be a distraction in front of it.  Then the app.
 show_final "$DEVICE_NAME" "$IP" "$CODE"
 
 if [ "$SESSION" = wayland ]; then
@@ -915,8 +1299,4 @@ if [ "$SESSION" = wayland ]; then
     echo
 fi
 
-# Same-window fallback: the bridge is a child of this installer, so stay
-# with it.  Closing this window still ends access, exactly as promised.
-if [ -n "$BRIDGE_PID" ]; then
-    wait "$BRIDGE_PID" || true
-fi
+open_bridge_app

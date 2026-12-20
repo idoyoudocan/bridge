@@ -697,7 +697,7 @@ class TestAuthPausedAndInfo(Case):
 
     def test_info_capabilities_and_version(self):
         info = self.r.json("GET", "/info")[2]
-        self.assertEqual(info["version"], "0.3.1")
+        self.assertEqual(info["version"], "0.4.0")
         for capability in ("screenshot", "mouse", "keyboard", "open", "ui",
                            "text", "observe", "wait", "screen-changes",
                            "actions", "ui-click", "files"):

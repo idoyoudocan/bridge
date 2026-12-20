@@ -5,11 +5,18 @@
 .DESCRIPTION
     Everything the installer added, checked one by one:
 
-    * the running bridge first (you are asked to close its window; nothing
-      is killed behind your back, and a stranger holding the port is never
-      touched - /health has to answer {"name":"techseba-bridge"}, or the
-      process has to plainly be our agent, before it counts as us);
-    * the four desktop shortcuts and the start-with-Windows shortcut;
+    * the running bridge and its app window first (nothing is killed
+      behind your back, and a stranger holding the port is never touched -
+      /health has to answer {"name":"techseba-bridge"}, or the process has
+      to plainly be ours by its full path in the install folder, or the PID
+      in runtime.json still running our agent, before it counts as us).
+      Started from the app's own Uninstall button the app is still open,
+      which is expected: the agent is stopped first, then the window, and
+      only then are files touched - a window left running could write its
+      settings back on the way out;
+    * the one "Techseba Bridge" shortcut on the desktop and in the Start
+      menu, an earlier install's four terminal shortcuts if any are still
+      there, and the start-with-Windows shortcut;
     * the Windows Firewall rule, whatever port was chosen at setup;
     * the keep-awake power settings, put back as they were when we recorded
       them;
@@ -377,9 +384,9 @@ if (-not $RemoveState -and -not $KeepState) {
         -Title 'Techseba Bridge - মুছে ফেলা / Uninstall' `
         -Heading 'এই PC থেকে সম্পূর্ণ মুছে ফেলব?' `
         -Body ("যা যা যাবে:`n" +
-               "•  Bridge-এর প্রোগ্রাম ফাইল`n" +
+               "•  Bridge-এর প্রোগ্রাম ফাইল আর app জানালাটা`n" +
                "•  সেটিংস, জোড়া লাগানোর চাবির ছাপ (token hash) আর লগ — মানে জোড়া লাগানো সহকারী পুরোপুরি বাতিল`n" +
-               "•  Desktop-এর Start / Pair / Pause / Resume, আর Windows চালু হলে শুরুর shortcut`n" +
+               "•  Desktop আর Start menu-র 'Techseba Bridge' আইকন, আর Windows চালু হলে শুরুর shortcut`n" +
                "•  Windows Firewall-এর নিয়মটা (port $Port)`n" +
                "•  PC জাগিয়ে রাখার সেটিং আগের মতো করে দেওয়া হবে`n`n" +
                "আর কিছু কোথাও রাখা হয়নি — registry, scheduled task, service, লুকানো ফোল্ডার, কিছুই না।`n`n" +
@@ -429,11 +436,11 @@ while ($true) {
     $answer = Show-ChoiceWindow -Problem `
         -Heading 'Bridge এখনো চলছে' `
         -Body ("চলমান অবস্থায় ফাইল মোছা ঠিক হবে না — অর্ধেক মুছে ঝুলে থাকতে পারে।`n`n" +
-               "আগে কালো Techseba Bridge জানালাটা বন্ধ করুন, তারপর নিচের প্রথম বোতামে চাপ দিন। " +
-               "জানালাটা খুঁজে না পেলে দ্বিতীয়টা — আমরা শুধু Bridge-টাই বন্ধ করব, অন্য কিছু নয়।`n`n" +
-               "The bridge is still running on port $Port. Close its window first.") `
+               "আগে Techseba Bridge app-এর ভেতর থেকে Stop করুন, তারপর নিচের প্রথম বোতামে চাপ দিন। " +
+               "না পারলে দ্বিতীয়টা — আমরা শুধু Bridge-টাই বন্ধ করব, অন্য কিছু নয়।`n`n" +
+               "The bridge is still running on port $Port. Stop it in the app first.") `
         -Choices @(
-            @{ Text = 'জানালা বন্ধ করেছি — আবার দেখো'; Value = 'retry'; Primary = $true },
+            @{ Text = 'App থেকে Stop করেছি — আবার দেখো'; Value = 'retry'; Primary = $true },
             @{ Text = 'Bridge-টা বন্ধ করে এগিয়ে যাও'; Value = 'stop' },
             @{ Text = 'বাতিল / Cancel'; Value = 'cancel' }
         )
@@ -449,15 +456,101 @@ while ($true) {
     break
 }
 
+# ---- the app window, and any agent the port did not show --------------------
+function Get-OurProcesses([string]$FileName) {
+    # Ours by full path in the install folder - never "python" in general,
+    # never whoever holds the port.  For the agent, the PID runtime.json
+    # names counts too, but only while that process really is running our
+    # agent: a stale file naming a reused PID must never get a stranger
+    # killed.
+    $path = Join-Path $InstallDir $FileName
+    $found = @()
+    foreach ($process in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+        if ($process.CommandLine -and $process.CommandLine.Contains($path)) {
+            $found += [int]$process.ProcessId
+        }
+    }
+    if ($FileName -eq 'techseba_bridge_agent.py') {
+        $runtimePath = Join-Path $StateDir 'runtime.json'
+        if (Test-Path $runtimePath) {
+            try {
+                $runtime = Get-Content $runtimePath -Raw | ConvertFrom-Json
+                foreach ($key in 'pid', 'agent_pid') {
+                    $value = $runtime.$key
+                    if ($value -and [int]$value -gt 1) {
+                        $process = Get-CimInstance Win32_Process `
+                            -Filter "ProcessId = $([int]$value)" -ErrorAction SilentlyContinue
+                        if ($process -and $process.CommandLine -and
+                            $process.CommandLine.Contains($path)) {
+                            $found += [int]$value
+                        }
+                        break
+                    }
+                }
+            } catch { }
+        }
+    }
+    return @($found | Select-Object -Unique)
+}
+
+$stoppedOurs = $false
+while ($true) {
+    $agentPids = @(Get-OurProcesses 'techseba_bridge_agent.py')
+    $appPids = @(Get-OurProcesses 'techseba_bridge_app.py')
+    if ($agentPids.Count -eq 0 -and $appPids.Count -eq 0) { break }
+
+    $answer = Show-ChoiceWindow -Problem `
+        -Heading 'Bridge-এর জানালা এখনো খোলা' `
+        -Body ("App থেকে uninstall চালালে জানালাটা খোলা থাকাই স্বাভাবিক — এবার ওটা বন্ধ হবে, সেটাই ঠিক।`n`n" +
+               "চলমান অবস্থায় ফাইল মুছলে জানালাটা বেরোনোর সময় সেটিংস আবার লিখে রাখতে পারে, " +
+               "আর অর্ধেক Bridge রয়ে যেত। তাই আগে Bridge, তারপর জানালা, তারপর ফাইল। " +
+               "শুধু আমাদের নিজের দুটোই বন্ধ হবে, অন্য কোনো প্রোগ্রাম নয়।`n`n" +
+               'The app window is still open, which is expected when uninstall starts from it. It closes now, then the files go.') `
+        -Choices @(
+            @{ Text = 'Bridge আর জানালা বন্ধ করে মুছো'; Value = 'stop'; Primary = $true },
+            @{ Text = 'নিজে বন্ধ করেছি — আবার দেখো'; Value = 'retry' },
+            @{ Text = 'বাতিল / Cancel'; Value = 'cancel' }
+        )
+    if ($answer -eq 'retry') { continue }
+    if ($answer -ne 'stop') {
+        Write-Host 'Cancelled. Nothing was removed.'
+        exit 0
+    }
+    # Agent first, so access ends before anything else; then the window.
+    foreach ($id in $agentPids) {
+        Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 600
+    foreach ($id in $appPids) {
+        Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 600
+    if (-not $stoppedOurs) {
+        $done += 'চলমান Bridge আর app-এর জানালা বন্ধ করা হয়েছে'
+        $stoppedOurs = $true
+    }
+    Write-Host '    Stopped the bridge and its app window (you asked for it).'
+    # Round again: what is still running is asked about, never deleted under.
+}
+
 # ---- shortcuts ---------------------------------------------------------------
 $removedShortcuts = @()
-$desktop = [Environment]::GetFolderPath('Desktop')
-foreach ($name in 'Start', 'Pair', 'Pause', 'Resume') {
-    $path = Join-Path $desktop "Techseba Bridge - $name.lnk"
-    if (Test-Path $path) {
-        Remove-Item $path -Force -ErrorAction SilentlyContinue
-        if (Test-Path $path) { $left += "Desktop shortcut '$name' মোছা যায়নি" }
-        else { $removedShortcuts += $name }
+# The one app shortcut, and an earlier install's four terminal ones if
+# this PC ever had them - desktop and Start menu both, exact names of
+# ours, nothing else.
+$shortcutNames = @('Techseba Bridge.lnk',
+                   'Techseba Bridge - Start.lnk', 'Techseba Bridge - Pair.lnk',
+                   'Techseba Bridge - Pause.lnk', 'Techseba Bridge - Resume.lnk')
+foreach ($folder in @([Environment]::GetFolderPath('Desktop'),
+                      [Environment]::GetFolderPath('Programs'))) {
+    if (-not $folder) { continue }
+    foreach ($name in $shortcutNames) {
+        $path = Join-Path $folder $name
+        if (Test-Path $path) {
+            Remove-Item $path -Force -ErrorAction SilentlyContinue
+            if (Test-Path $path) { $left += "Shortcut '$name' মোছা যায়নি ($folder)" }
+            else { $removedShortcuts += $name }
+        }
     }
 }
 $startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'Techseba Bridge.lnk'
@@ -467,11 +560,20 @@ if (Test-Path $startup) {
     if (Test-Path $startup) { $left += 'Windows চালু হলে শুরুর shortcut মোছা যায়নি' }
     else { $startupGone = $true }
 }
+# The app's own autostart switch falls back to a plain .cmd when
+# PowerShell will not make a shortcut for it.  Ours by name, so it goes
+# too - a bridge that starts itself after uninstall would be a lie.
+$startupCmd = Join-Path ([Environment]::GetFolderPath('Startup')) 'Techseba Bridge.cmd'
+if (Test-Path $startupCmd) {
+    Remove-Item $startupCmd -Force -ErrorAction SilentlyContinue
+    if (Test-Path $startupCmd) { $left += 'Windows চালু হলে শুরুর .cmd ফাইলটা মোছা যায়নি' }
+    else { $startupGone = $true }
+}
 if ($removedShortcuts.Count -gt 0) {
-    $done += "Desktop shortcut মুছেছে: $($removedShortcuts -join ' / ')"
-    Write-Host "    Removed desktop shortcuts: $($removedShortcuts -join ', ')"
+    $done += "Desktop আর Start menu থেকে Bridge-এর আইকন মুছেছে"
+    Write-Host "    Removed shortcuts: $(($removedShortcuts | Select-Object -Unique) -join ', ')"
 } else {
-    $done += 'Desktop-এ Bridge-এর কোনো shortcut ছিল না'
+    $done += 'Desktop বা Start menu-তে Bridge-এর কোনো আইকন ছিল না'
 }
 if ($startupGone) {
     $done += 'Windows চালু হলে নিজে শুরুর shortcut মুছেছে'
@@ -567,8 +669,20 @@ if (Test-Path $InstallDir) {
             Where-Object { $_.FullName -ne $PSCommandPath } |
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
         $sweepLater = $true
-        $done += 'প্রোগ্রাম ফাইল মুছেছে (এই জানালা বন্ধের দুই সেকেন্ড পর শেষ খালি ফোল্ডারটাও যাবে)'
-        Write-Host '    Program files removed; the last folder goes when this closes.'
+        # Checked, not assumed: a file some window still holds open is
+        # named in the receipt, and the sweep after this closes is a
+        # second try, not a promise.
+        $remaining = @(Get-ChildItem $InstallDir -Force -ErrorAction SilentlyContinue |
+                       Where-Object { $_.FullName -ne $PSCommandPath } |
+                       ForEach-Object { $_.Name })
+        if ($remaining.Count -gt 0) {
+            $left += ("প্রোগ্রামের কিছু ফাইল এখনো আটকে আছে (" + ($remaining -join ', ') +
+                      ")। এই জানালা বন্ধের পর আবার মোছার চেষ্টা হবে; তবু থাকলে ফোল্ডারটা হাতে মুছে দিন: $InstallDir")
+            Write-Host "    Some program files are still held open: $($remaining -join ', ')" -ForegroundColor Yellow
+        } else {
+            $done += 'প্রোগ্রাম ফাইল আর app মুছেছে (এই জানালা বন্ধের দুই সেকেন্ড পর শেষ খালি ফোল্ডারটাও যাবে)'
+            Write-Host '    Program files and the app removed; the last folder goes when this closes.'
+        }
     } else {
         Remove-Item $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
         if (Test-Path $InstallDir) {
