@@ -1,0 +1,13 @@
+.env
+.env.*
+__pycache__/
+*.pyc
+profiles.json
+config.json
+state.json
+audit.log
+PAUSED
+*.png.json
+dist/
+build/
+*.exe

@@ -1,0 +1,631 @@
+#!/usr/bin/env bash
+# Techseba Bridge installer for Ubuntu / Linux - one form, then everything
+# itself.
+#
+# For the owner of this PC.  Run this (or double-click the .desktop file),
+# fill in ONE form, press "Set up", sign in to Tailscale in your own
+# browser, and give the pairing code to your assistant.  Nothing to set up
+# by hand: no VNC, no SSH key, no forwarder, no proxy, no port forwarding.
+#
+# About the password, honestly
+# ----------------------------
+# On Linux it has a real job: installing Tailscale, xdotool and scrot with
+# apt needs sudo.  It goes to `sudo -S` on this machine only, once, and is
+# then cleared from memory.  It is never written to a file, a log or the
+# config, and never sent to your assistant.  The bridge itself runs as you,
+# in your own session, with no password at all.  Tailscale sign-in happens
+# in your browser on Tailscale's own page - we never see that password.
+#
+# Wayland, honestly: Wayland blocks one program from sending mouse and
+# keyboard input to another, on purpose.  On Wayland the assistant can see
+# the screen (where a screenshot tool allows it), open things and move
+# files, but cannot click or type.  Choosing "Ubuntu on Xorg" at the login
+# screen makes everything work.  This installer never switches your session
+# for you.
+set -u
+
+PORT="${TECHSEBA_BRIDGE_PORT:-8765}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$HOME/.local/share/techseba-bridge"
+STATE_DIR="$HOME/.techseba-bridge"     # the agent's own default
+
+# --------------------------------------------------------------------------
+# A terminal to be visible in (double-clicking should still show progress)
+# --------------------------------------------------------------------------
+if [ ! -t 1 ] && [ -z "${TECHSEBA_BRIDGE_REEXEC:-}" ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    export TECHSEBA_BRIDGE_REEXEC=1
+    if command -v gnome-terminal >/dev/null 2>&1; then
+        exec gnome-terminal --title="Techseba Bridge - Setup" -- bash "$0" "$@"
+    elif command -v x-terminal-emulator >/dev/null 2>&1; then
+        exec x-terminal-emulator -e bash "$0" "$@"
+    elif command -v xterm >/dev/null 2>&1; then
+        exec xterm -T "Techseba Bridge - Setup" -e bash "$0" "$@"
+    fi
+fi
+
+step() { printf '\n\033[32m==> %s\033[0m\n' "$1"; }
+note() { printf '    %s\n' "$1"; }
+die() {
+    printf '\n\033[31m%s\033[0m\n' "$1" >&2
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+        zenity --error --title="Techseba Bridge" --width=460 --text="$1" 2>/dev/null || true
+    fi
+    printf 'Press Enter to close. '
+    read -r _ || true
+    exit 1
+}
+
+session_type() {
+    case "${XDG_SESSION_TYPE:-}" in
+        wayland) echo wayland ;;
+        x11) echo x11 ;;
+        *) if [ -n "${WAYLAND_DISPLAY:-}" ]; then echo wayland
+           elif [ -n "${DISPLAY:-}" ]; then echo x11
+           else echo none; fi ;;
+    esac
+}
+
+# --------------------------------------------------------------------------
+# The one form: zenity, else tkinter, else the terminal.  Same questions.
+# --------------------------------------------------------------------------
+
+DEVICE_NAME=""; USER_NAME=""; PASSWORD=""
+ALLOW_COMMANDS=no; AUTO_START=no; KEEP_AWAKE=no; CONSENT=no
+
+yes_or_no() {
+    case "$1" in *Yes*|*yes*|*হ্যাঁ*) echo yes ;; *) echo no ;; esac
+}
+
+form_zenity() {
+    # zenity cannot pre-fill an entry, so the labels carry the defaults and
+    # an empty box means "that one".  It has no checkbox in a form either,
+    # so the yes/no choices are drop-downs that start at No.
+    zenity --help-forms 2>/dev/null | grep -q -- '--add-combo' || return 1
+    local sep='|TB|' out status rest field
+    local -a fields=()
+    out="$(zenity --forms --title="Techseba Bridge - সেটআপ / Set up" --width=660 \
+        --separator="$sep" \
+        --ok-label="সেটআপ করো / Set up" --cancel-label="বাতিল / Cancel" \
+        --text="আপনার নিজের PC, আপনার নিজের সহকারী — চাবি আপনার হাতেই।
+
+এই একটা ফর্মই সব। VNC, SSH key, proxy — কিছুই হাতে সাজাতে হবে না।
+পাসওয়ার্ডটা শুধু এই PC-তেই sudo-তে যাবে (Tailscale আর দরকারি প্যাকেজ বসাতে)।
+ফাইলে, লগে, config-এ লেখা হবে না, সহকারীর কাছে পাঠানোও হবে না।
+Tailscale-এর লগইন হবে আপনার browser-এ, Tailscale-এর নিজের পেজে।
+
+Command বন্ধ থাকাই নিরাপদ; স্ক্রিন-মাউস-কিবোর্ড-ফাইলের জন্য লাগে না।
+খালি ঘর মানে পাশে লেখা নামটাই।" \
+        --add-entry="PC-র নাম (খালি = $(hostname))" \
+        --add-entry="Username (খালি = ${USER:-})" \
+        --add-password="এই PC-র পাসওয়ার্ড (sudo)" \
+        --add-combo="সহকারীকে command চালাতে দেওয়া?" --combo-values="না / No|হ্যাঁ / Yes" \
+        --add-combo="লগইন করলে নিজে শুরু হবে?" --combo-values="না / No|হ্যাঁ / Yes" \
+        --add-combo="PC-কে ঘুমাতে না দেওয়া?" --combo-values="না / No|হ্যাঁ / Yes" \
+        --add-combo="আমি এই PC-র মালিক, নিজে সেটআপ করছি" --combo-values="না / No|হ্যাঁ / Yes" \
+        2>/dev/null)"
+    status=$?
+    [ $status -eq 0 ] || return 2          # cancelled
+    rest="$out"
+    while [ "${rest#*"$sep"}" != "$rest" ]; do
+        field="${rest%%"$sep"*}"
+        fields+=("$field")
+        rest="${rest#*"$sep"}"
+    done
+    fields+=("$rest")
+    DEVICE_NAME="${fields[0]:-}"; USER_NAME="${fields[1]:-}"; PASSWORD="${fields[2]:-}"
+    ALLOW_COMMANDS="$(yes_or_no "${fields[3]:-}")"
+    AUTO_START="$(yes_or_no "${fields[4]:-}")"
+    KEEP_AWAKE="$(yes_or_no "${fields[5]:-}")"
+    CONSENT="$(yes_or_no "${fields[6]:-}")"
+    out=""; fields=()
+    return 0
+}
+
+form_tkinter() {
+    [ -f "$SCRIPT_DIR/setup-form.py" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 -c 'import tkinter' >/dev/null 2>&1 || return 1
+    local out status line key value
+    out="$(python3 "$SCRIPT_DIR/setup-form.py")"
+    status=$?
+    [ $status -eq 0 ] || return 2
+    while IFS= read -r line; do
+        key="${line%%=*}"; value="${line#*=}"
+        case "$key" in
+            device_name) DEVICE_NAME="$value" ;;
+            username) USER_NAME="$value" ;;
+            password) PASSWORD="$value" ;;
+            allow_commands) ALLOW_COMMANDS="$value" ;;
+            auto_start) AUTO_START="$value" ;;
+            keep_awake) KEEP_AWAKE="$value" ;;
+            consent) CONSENT="$value" ;;
+        esac
+    done <<EOF
+$out
+EOF
+    out=""
+    return 0
+}
+
+ask_yes_no() {   # $1 question -> yes/no, No unless clearly yes
+    local answer=""
+    # The prompt must go to stderr: stdout is the answer itself, captured
+    # by the caller.  (Found by actually running the terminal form.)
+    printf '%s [y/N] ' "$1" >&2
+    read -r answer || true
+    case "$answer" in y|Y|yes|Yes|YES|হ্যাঁ) echo yes ;; *) echo no ;; esac
+}
+
+form_terminal() {
+    echo
+    echo "  Techseba Bridge - সেটআপ / Set up"
+    echo "  আপনার নিজের PC, আপনার নিজের সহকারী — চাবি আপনার হাতেই।"
+    echo "  পাসওয়ার্ড শুধু এই PC-তেই sudo-তে যাবে, কোথাও রাখা বা পাঠানো হবে না।"
+    echo
+    printf 'PC-র নাম [%s]: ' "$(hostname)"; read -r DEVICE_NAME || true
+    printf 'Username [%s]: ' "${USER:-}"; read -r USER_NAME || true
+    printf 'এই PC-র পাসওয়ার্ড (sudo, দেখা যাবে না): '
+    read -r -s PASSWORD || true; echo
+    ALLOW_COMMANDS="$(ask_yes_no 'সহকারীকে command চালাতে দেওয়া? (বন্ধ থাকাই নিরাপদ)')"
+    AUTO_START="$(ask_yes_no 'লগইন করলে নিজে শুরু হবে?')"
+    KEEP_AWAKE="$(ask_yes_no 'PC-কে ঘুমাতে না দেওয়া?')"
+    CONSENT="$(ask_yes_no 'আমি এই PC-র মালিক, আর আমি নিজে এই সেটআপ করছি?')"
+    return 0
+}
+
+show_form() {
+    local status=1
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+        form_zenity; status=$?
+    fi
+    if [ $status -eq 1 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        form_tkinter; status=$?
+    fi
+    if [ $status -eq 1 ]; then
+        form_terminal; status=$?
+    fi
+    return $status
+}
+
+# --------------------------------------------------------------------------
+# sudo: the password's one job, then it is gone
+# --------------------------------------------------------------------------
+
+ask_password_again() {
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+        # zenity's password dialog takes no --text, so the title says it.
+        zenity --password --title="Techseba Bridge - পাসওয়ার্ড মিলল না, আবার দিন (sudo)" 2>/dev/null
+    else
+        local again=""
+        printf 'পাসওয়ার্ড মিলল না। আবার দিন: ' >&2
+        read -r -s again || true
+        echo >&2
+        printf '%s' "$again"
+    fi
+}
+
+ensure_sudo() {
+    command -v sudo >/dev/null 2>&1 || die "এই PC-তে sudo নেই, তাই প্যাকেজ বসানো যাচ্ছে না।
+Admin user দিয়ে লগইন করে আবার চালান। / No sudo on this machine."
+
+    if sudo -n true 2>/dev/null; then
+        PASSWORD=""; unset PASSWORD
+        note "sudo আগে থেকেই খোলা আছে; পাসওয়ার্ড লাগল না।"
+        return 0
+    fi
+
+    local attempt
+    for attempt in 1 2 3; do
+        if [ -n "${PASSWORD:-}" ] && printf '%s\n' "$PASSWORD" | sudo -S -p '' -v 2>/dev/null; then
+            PASSWORD=""; unset PASSWORD
+            note "sudo হয়ে গেছে। পাসওয়ার্ড মুছে ফেলা হলো — কোথাও লেখা হয়নি।"
+            return 0
+        fi
+        PASSWORD=""
+        [ "$attempt" -lt 3 ] || break
+        PASSWORD="$(ask_password_again)" || PASSWORD=""
+        [ -n "$PASSWORD" ] || break
+    done
+    PASSWORD=""; unset PASSWORD
+    die "sudo হচ্ছে না। হয় পাসওয়ার্ড ভুল, নয় এই user-এর sudo-র অনুমতি নেই।
+
+Ubuntu-তে প্রথম user-টাই admin। সেই user দিয়ে লগইন করে আবার চালান।
+কিছুই বদলানো হয়নি। / sudo failed: wrong password, or this user is not an administrator."
+}
+
+apt_install() {
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+}
+
+# --------------------------------------------------------------------------
+# Tailscale: official apt repository, sign-in in the owner's own browser
+# --------------------------------------------------------------------------
+
+tailscale_ip() {
+    command -v tailscale >/dev/null 2>&1 || return 1
+    local ip
+    ip="$(tailscale ip -4 2>/dev/null | head -n 1)"
+    case "$ip" in
+        100.*) printf '%s' "$ip"; return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+install_tailscale() {
+    command -v tailscale >/dev/null 2>&1 && { note "Tailscale আগে থেকেই আছে।"; return 0; }
+
+    local distro=ubuntu codename=""
+    if [ -r /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        codename="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
+        [ "${ID:-}" = debian ] && distro=debian
+    fi
+
+    if [ -n "$codename" ]; then
+        note "Tailscale-এর অফিসিয়াল apt repository থেকে বসাচ্ছি ($distro/$codename)..."
+        sudo mkdir -p --mode=0755 /usr/share/keyrings
+        if curl -fsSL "https://pkgs.tailscale.com/stable/$distro/$codename.noarmor.gpg" \
+                | sudo tee /usr/share/keyrings/tailscale-archive-keyring.gpg >/dev/null \
+           && curl -fsSL "https://pkgs.tailscale.com/stable/$distro/$codename.tailscale-keyring.list" \
+                | sudo tee /etc/apt/sources.list.d/tailscale.list >/dev/null; then
+            sudo apt-get update
+            apt_install tailscale && return 0
+        fi
+        note "ওই repository-টা কাজ করল না; Ubuntu-র নিজের প্যাকেজ দেখছি।"
+    fi
+
+    apt_install tailscale && return 0
+    die "Tailscale বসানো গেল না। Internet আছে কিনা দেখুন, তারপর আবার চালান।
+নিজে বসাতে চাইলে: https://tailscale.com/download/linux
+/ Could not install Tailscale."
+}
+
+connect_tailscale() {
+    local ip
+    if ip="$(tailscale_ip)"; then note "আগে থেকেই connected: $ip" >&2; printf '%s' "$ip"; return 0; fi
+
+    sudo systemctl enable --now tailscaled >/dev/null 2>&1 || true
+
+    # `tailscale up` prints a sign-in link and waits.  We open that link in
+    # the owner's browser - the sign-in is Tailscale's, on Tailscale's page,
+    # with the owner's own account.  We never see it.
+    local log
+    log="$(mktemp)"
+    note "Tailscale-এর লগইন পেজ browser-এ খুলবে — একই অ্যাকাউন্টে লগইন করুন," >&2
+    note "যেটাতে আপনার সহকারী আছে। অন্য অ্যাকাউন্ট হলে সহকারী এই PC দেখতেই পাবে না।" >&2
+    sudo tailscale up >"$log" 2>&1 &
+    local up_pid=$! url="" opened=0 attempt
+    for attempt in $(seq 1 150); do          # about five minutes
+        if [ "$opened" = 0 ]; then
+            url="$(grep -o 'https://login\.tailscale\.com/[^[:space:]]*' "$log" | head -n 1)"
+            if [ -n "$url" ]; then
+                opened=1
+                note "লগইনের লিংক: $url" >&2
+                xdg-open "$url" >/dev/null 2>&1 || true
+            fi
+        fi
+        if ip="$(tailscale_ip)"; then
+            rm -f "$log"
+            note "Connected: $ip" >&2
+            printf '%s' "$ip"
+            return 0
+        fi
+        kill -0 "$up_pid" 2>/dev/null || break
+        sleep 2
+    done
+    cat "$log" >&2; rm -f "$log"
+    return 1
+}
+
+# --------------------------------------------------------------------------
+# Shortcuts, power, firewall
+# --------------------------------------------------------------------------
+
+make_desktop_file() {   # $1 path  $2 name  $3 comment  $4 action  $5 terminal
+    cat > "$1" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=$2
+Comment=$3
+Exec=$INSTALL_DIR/techseba-bridge-control.sh $4
+Icon=network-workgroup
+Terminal=$5
+Categories=Network;Utility;
+EOF
+    chmod +x "$1"
+    # GNOME wants a desktop file trusted before it will run on double-click.
+    gio set "$1" metadata::trusted true >/dev/null 2>&1 || true
+}
+
+keep_awake() {
+    # Prints the previous values as JSON-ish key=value, so uninstall can
+    # put them back.  GNOME only; elsewhere we say so plainly.
+    if ! command -v gsettings >/dev/null 2>&1 \
+       || ! gsettings list-schemas 2>/dev/null | grep -qx 'org.gnome.desktop.session'; then
+        note "GNOME নয় বলে ঘুমের সেটিং নিজে বদলাতে পারলাম না।" >&2
+        note "Settings থেকে Power > Screen Blank আর Automatic Suspend বন্ধ করে দিন।" >&2
+        return 0
+    fi
+    printf 'idle_delay=%s\n' "$(gsettings get org.gnome.desktop.session idle-delay)"
+    printf 'sleep_ac=%s\n' "$(gsettings get org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 2>/dev/null || echo '')"
+    gsettings set org.gnome.desktop.session idle-delay 0
+    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing' 2>/dev/null || true
+    note "চার্জে থাকা অবস্থায় PC ঘুমাবে না, স্ক্রিনও বন্ধ হবে না।" >&2
+    note "নিজে লক করলে (Super+L) সব লুকানোই থাকবে — সেটাই ঠিক।" >&2
+}
+
+firewall() {
+    if ! command -v ufw >/dev/null 2>&1; then
+        note "ufw নেই; দরকারও নেই — bridge শুধু Tailscale-এর ঠিকানাতেই শোনে।"
+        return 0
+    fi
+    if ! sudo ufw status 2>/dev/null | grep -qi 'Status: active'; then
+        note "ufw বন্ধ আছে, আমি চালু করছি না (ওটা আপনার সিদ্ধান্ত)।"
+        note "Bridge এমনিতেই শুধু Tailscale-এর ঠিকানাতে শোনে, বাকি সবাইকে ফেরায়।"
+        return 0
+    fi
+    # The Tailscale interface only - never a public opening.
+    sudo ufw allow in on tailscale0 to any port "$PORT" proto tcp \
+        comment 'Techseba Bridge (Tailscale only)' >/dev/null
+    note "ufw: শুধু tailscale0 দিয়ে $PORT পোর্ট খোলা। বাইরে থেকে নয়।"
+}
+
+open_terminal() {   # runs a command in a new, visible terminal window
+    if command -v gnome-terminal >/dev/null 2>&1; then
+        gnome-terminal --title="Techseba Bridge" -- "$@" &
+    elif command -v x-terminal-emulator >/dev/null 2>&1; then
+        x-terminal-emulator -e "$@" &
+    elif command -v xterm >/dev/null 2>&1; then
+        xterm -T "Techseba Bridge" -e "$@" &
+    else
+        return 1
+    fi
+    return 0
+}
+
+show_final() {   # $1 name  $2 ip  $3 code
+    echo
+    echo "  ============================================================"
+    echo "    হয়ে গেছে!  Ido-কে এই দুটো দিন — আর কিছু লাগবে না।"
+    echo
+    echo "    Tailscale IP : $2"
+    if [ -n "$3" ]; then
+        echo "    Pairing code : $3      (১০ মিনিট, একবারই কাজ করবে)"
+    else
+        echo "    Pairing code : bridge-এর জানালায় বড় করে লেখা আছে"
+    fi
+    echo
+    echo "    Bridge-এর জানালাটা খোলা রাখুন — বন্ধ করলেই ঢোকা বন্ধ।"
+    echo "  ============================================================"
+    echo
+
+    local text="Techseba Bridge
+PC: $1
+Tailscale IP: $2
+Pairing code: $3"
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+        local pressed
+        pressed="$(zenity --info --title="Techseba Bridge - হয়ে গেছে" --width=520 \
+            --ok-label="বন্ধ করো / Close" --extra-button="Copy করো / Copy for Ido" \
+            --text="হয়ে গেছে! Ido-কে এই দুটো দিন — আর কিছু লাগবে না।
+
+Tailscale IP
+<span size='x-large'><b>$2</b></span>
+
+Pairing code (১০ মিনিট, একবারই কাজ করবে)
+<span size='xx-large'><b>${3:-bridge-এর জানালায় আছে}</b></span>
+
+Bridge-এর জানালাটা খোলা রাখুন — ওটা বন্ধ করলেই সহকারীর ঢোকা বন্ধ।" 2>/dev/null)"
+        if [ -n "$pressed" ]; then
+            if command -v wl-copy >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+                printf '%s' "$text" | wl-copy
+            elif command -v xclip >/dev/null 2>&1; then
+                printf '%s' "$text" | xclip -selection clipboard
+            fi
+            note "Copy হয়ে গেছে। Ido-কে পাঠিয়ে দিন।"
+        fi
+    elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -f "$SCRIPT_DIR/setup-form.py" ] \
+         && python3 -c 'import tkinter' >/dev/null 2>&1; then
+        python3 "$SCRIPT_DIR/setup-form.py" --final "$1" "$2" "$3" || true
+    fi
+}
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+echo
+echo "  Techseba Bridge"
+echo "  একটা ফর্ম, তারপর সব নিজে নিজে। No VNC, no SSH key, no proxy, no forwarder."
+
+SESSION="$(session_type)"
+if [ "$SESSION" = wayland ]; then
+    echo
+    echo "  সৎ কথা আগে: এই session-টা Wayland।"
+    echo "  Wayland-এ একটা প্রোগ্রাম আরেকটাতে মাউস-কিবোর্ড পাঠাতে পারে না —"
+    echo "  ওটা ইচ্ছে করেই এমন। তাই সহকারী স্ক্রিন দেখতে, ফাইল নিতে-দিতে আর"
+    echo "  জিনিস খুলতে পারবে, কিন্তু ক্লিক বা টাইপ করতে পারবে না।"
+    echo "  পুরোটা চাইলে: লগআউট করে লগইনের পর্দায় গিয়ার আইকনে চেপে"
+    echo "  \"Ubuntu on Xorg\" বেছে লগইন করুন। আমি জোর করে বদলাব না।"
+    echo "  সেটআপটা এখনই করে রাখা যায়; Xorg-এ গেলেই পুরোটা চলবে।"
+fi
+
+if ! show_form; then
+    echo "বাতিল। এই PC-তে কিছুই বদলানো হয়নি। / Cancelled, nothing changed."
+    exit 0
+fi
+
+DEVICE_NAME="${DEVICE_NAME:-$(hostname)}"
+USER_NAME="${USER_NAME:-${USER:-}}"
+if [ "$CONSENT" != yes ]; then
+    PASSWORD=""; unset PASSWORD
+    die "সম্মতির ঘরে হ্যাঁ বলা হয়নি, তাই সেটআপ এগোল না। কিছুই বদলানো হয়নি।
+আবার চালিয়ে \"আমি এই PC-র মালিক\" ঘরে হ্যাঁ দিন।"
+fi
+if [ "$USER_NAME" != "${USER:-}" ]; then
+    note "লক্ষ করুন: আপনি লগইন করে আছেন ${USER:-} হিসেবে, আর bridge সেই"
+    note "session-এই চলবে। sudo-র পাসওয়ার্ডটাও ${USER:-}-এরই হতে হবে।"
+fi
+
+AGENT_SOURCE=""
+for place in "$SCRIPT_DIR/../agent/techseba_bridge_agent.py" \
+             "$SCRIPT_DIR/techseba_bridge_agent.py" \
+             "$SCRIPT_DIR/agent/techseba_bridge_agent.py"; do
+    [ -f "$place" ] && { AGENT_SOURCE="$place"; break; }
+done
+[ -n "$AGENT_SOURCE" ] || die "Agent পাওয়া যাচ্ছে না (agent/techseba_bridge_agent.py)।
+পুরো Techseba Bridge ফোল্ডারটা খুলে তার ভেতর থেকে installer চালান।"
+
+# No pretend features: an agent without a Linux backend would show a test
+# screen and quietly do nothing, and the owner would be the last to know.
+if ! grep -q 'xdotool' "$AGENT_SOURCE"; then
+    PASSWORD=""; unset PASSWORD
+    die "এই agent-টাতে Linux-এর স্ক্রিন-মাউস-কিবোর্ড এখনো নেই, তাই আমি বসাচ্ছি না।
+ভুয়া জিনিস বসিয়ে \"হয়ে গেছে\" বলা যাবে না। নতুন সংস্করণ নিয়ে আবার চালান।
+/ This agent build has no Linux backend yet; refusing to install a pretend one."
+fi
+
+step "sudo (পাসওয়ার্ডের একটাই কাজ)"
+ensure_sudo
+
+step "দরকারি প্যাকেজ (python3, xdotool, scrot...)"
+sudo apt-get update
+# xdotool and scrot go in even on Wayland, so logging in on Xorg later just
+# works, with no second setup.
+apt_install python3 xdotool scrot gnome-screenshot xdg-utils \
+            x11-xserver-utils curl ca-certificates xclip wl-clipboard \
+    || die "প্যাকেজ বসাতে গিয়ে apt আটকে গেল। উপরের বার্তাটা দেখুন; Internet ঠিক থাকলে আবার চালান।"
+
+step "Tailscale (আপনার নিজের নেটওয়ার্ক — PC-টা internet-এ খোলা নয়)"
+install_tailscale
+IP="$(connect_tailscale)" || die "Tailscale-এ লগইনটা শেষ হলো না।
+আবার চালান; লগইনের পেজটা আবার খুলবে। কিছু ভাঙেনি।"
+note "Tailscale IP: $IP"
+
+step "Bridge কপি আর আপনার পছন্দগুলো"
+mkdir -p "$INSTALL_DIR" "$STATE_DIR"
+cp "$AGENT_SOURCE" "$INSTALL_DIR/techseba_bridge_agent.py"
+cp "$SCRIPT_DIR/techseba-bridge-control.sh" "$INSTALL_DIR/"
+chmod +x "$INSTALL_DIR/techseba-bridge-control.sh"
+for extra in uninstall-ubuntu.sh setup-form.py; do
+    [ -f "$SCRIPT_DIR/$extra" ] && cp "$SCRIPT_DIR/$extra" "$INSTALL_DIR/"
+done
+chmod +x "$INSTALL_DIR/uninstall-ubuntu.sh" 2>/dev/null || true
+
+# config.json: merge, never clobber.  Name and username are plain
+# information; the password is not here and never was.
+ALLOW_COMMANDS="$ALLOW_COMMANDS" DEVICE_NAME="$DEVICE_NAME" USER_NAME="$USER_NAME" \
+STATE_DIR="$STATE_DIR" python3 <<'PY'
+import json, os, pathlib
+path = pathlib.Path(os.environ["STATE_DIR"]) / "config.json"
+try:
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        config = {}
+except Exception:
+    config = {}
+config.update({
+    "allow_commands": os.environ["ALLOW_COMMANDS"] == "yes",
+    "device_name": os.environ["DEVICE_NAME"],
+    "owner_username": os.environ["USER_NAME"],
+})
+path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+PY
+if [ "$ALLOW_COMMANDS" = yes ]; then note "Command: চালু (আপনি হ্যাঁ বলেছেন)"
+else note "Command: বন্ধ"; fi
+
+POWER_BEFORE=""
+if [ "$KEEP_AWAKE" = yes ]; then
+    step "PC-কে জাগিয়ে রাখা"
+    POWER_BEFORE="$(keep_awake)"
+fi
+
+step "Desktop shortcut"
+DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
+mkdir -p "$DESKTOP_DIR" "$HOME/.local/share/applications"
+for spec in \
+    "start|Techseba Bridge - Start|Bridge চালু করুন (জানালা বন্ধ করলেই বন্ধ)|true" \
+    "pair|Techseba Bridge - Pair|নতুন pairing code (আগেরটা বাতিল)|true" \
+    "pause|Techseba Bridge - Pause|সঙ্গে সঙ্গে বন্ধ করুন|false" \
+    "resume|Techseba Bridge - Resume|আবার চালু করুন|false"
+do
+    action="${spec%%|*}"; rest="${spec#*|}"
+    name="${rest%%|*}"; rest="${rest#*|}"
+    comment="${rest%%|*}"; terminal="${rest#*|}"
+    make_desktop_file "$DESKTOP_DIR/techseba-bridge-$action.desktop" \
+        "$name" "$comment" "$action" "$terminal"
+    cp "$DESKTOP_DIR/techseba-bridge-$action.desktop" "$HOME/.local/share/applications/"
+done
+note "Start / Pair / Pause / Resume desktop-এ আছে।"
+
+AUTOSTART_FILE="$HOME/.config/autostart/techseba-bridge.desktop"
+if [ "$AUTO_START" = yes ]; then
+    mkdir -p "$HOME/.config/autostart"
+    make_desktop_file "$AUTOSTART_FILE" "Techseba Bridge" \
+        "লগইন করলে নিজে শুরু হয়, কারণ মালিক চেয়েছেন" start true
+    note "লগইন করলে নিজে শুরু হবে, চোখের সামনেই: $AUTOSTART_FILE"
+elif [ -f "$AUTOSTART_FILE" ]; then
+    rm -f "$AUTOSTART_FILE"
+    note "আগের autostart সরিয়ে দেওয়া হলো (আপনি হ্যাঁ বলেননি)।"
+fi
+
+step "Firewall"
+firewall
+
+# What we did, so uninstall can undo exactly that.  No secrets in here.
+PORT="$PORT" DEVICE_NAME="$DEVICE_NAME" USER_NAME="$USER_NAME" \
+ALLOW_COMMANDS="$ALLOW_COMMANDS" AUTO_START="$AUTO_START" KEEP_AWAKE="$KEEP_AWAKE" \
+SESSION="$SESSION" POWER_BEFORE="$POWER_BEFORE" INSTALL_DIR="$INSTALL_DIR" python3 <<'PY'
+import json, os, pathlib, time
+power = {}
+for line in os.environ.get("POWER_BEFORE", "").splitlines():
+    if "=" in line:
+        key, value = line.split("=", 1)
+        power[key.strip()] = value.strip()
+record = {
+    "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    "port": int(os.environ["PORT"]),
+    "device_name": os.environ["DEVICE_NAME"],
+    "owner_username": os.environ["USER_NAME"],
+    "allow_commands": os.environ["ALLOW_COMMANDS"] == "yes",
+    "auto_start": os.environ["AUTO_START"] == "yes",
+    "keep_awake": os.environ["KEEP_AWAKE"] == "yes",
+    "power_before": power,
+    "session_at_install": os.environ["SESSION"],
+}
+path = pathlib.Path(os.environ["INSTALL_DIR"]) / "install.json"
+path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+PY
+
+step "Bridge চালু করে pairing code আনা"
+CODE_FILE="$(mktemp -u "${TMPDIR:-/tmp}/techseba-bridge-code-XXXXXX")"
+if ! open_terminal "$INSTALL_DIR/techseba-bridge-control.sh" pair "$CODE_FILE"; then
+    note "নতুন terminal খুলতে পারলাম না; bridge এই জানালাতেই চলবে।"
+    note "কোডটা নিচে দেখা যাবে। বন্ধ করতে Ctrl+C।"
+    rm -f "$CODE_FILE"
+    exec "$INSTALL_DIR/techseba-bridge-control.sh" pair
+fi
+
+CODE=""
+for attempt in $(seq 1 60); do
+    if [ -s "$CODE_FILE" ]; then
+        CODE="$(cat "$CODE_FILE")"
+        rm -f "$CODE_FILE"
+        break
+    fi
+    sleep 0.5
+done
+rm -f "$CODE_FILE"
+
+SETTLED="$(tailscale_ip || true)"
+[ -n "$SETTLED" ] && IP="$SETTLED"
+
+show_final "$DEVICE_NAME" "$IP" "$CODE"
+
+if [ "$SESSION" = wayland ]; then
+    echo "  মনে রাখবেন: এখন Wayland, তাই ক্লিক-টাইপ চলবে না।"
+    echo "  লগআউট করে \"Ubuntu on Xorg\" বেছে ঢুকলেই পুরোটা চলবে, সেটআপ আবার লাগবে না।"
+    echo
+fi

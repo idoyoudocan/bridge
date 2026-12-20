@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Techseba Bridge - সেটআপ / Set up
+Comment=একটা ফর্ম, তারপর সব নিজে নিজে। One form, then everything itself.
+# %k is this file's own location, so the installer beside it is found
+# wherever the folder was unzipped.  GNOME may ask you to right-click this
+# file and choose "Allow Launching" the first time - that is GNOME being
+# careful with downloaded files, and it is right to be.  If double-clicking
+# only opens a text editor, open a terminal in this folder and run:
+#     bash install-ubuntu.sh
+Exec=sh -c 'exec bash "$(dirname "$1")/install-ubuntu.sh"' sh %k
+Icon=network-workgroup
+Terminal=true
+Categories=Network;Utility;

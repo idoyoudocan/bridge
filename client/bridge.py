@@ -1,0 +1,1037 @@
+#!/usr/bin/env python3
+"""Techseba Bridge client -- control your own paired Windows PC over Tailscale.
+
+Pure standard library, Python 3.10+.  Implements protocol v1
+(docs/PROTOCOL.md) exactly: plain HTTP inside a Tailscale tailnet,
+bearer-token auth after a one-time pairing code.
+
+Profiles
+--------
+Paired devices live in ``~/.config/techseba-bridge/profiles.json``
+(override with ``TECHSEBA_BRIDGE_PROFILES``).  The file contains the
+bearer token for each PC, so it is created mode 0600 inside a 0700
+directory -- treat it like an SSH key: never commit it, never share it.
+Tokens and proxy credentials are never printed by this client.
+
+Connection: no manual proxy / forwarder setup
+---------------------------------------------
+You should never have to hand-configure a proxy, an SSH tunnel or a
+forwarder process just to reach your own PC.  In order of precedence:
+
+1. ``--no-proxy``                -- direct connection only.
+2. ``--proxy URL``               -- that HTTP CONNECT proxy only.
+3. ``TECHSEBA_BRIDGE_PROXY``     -- same, from the environment
+                                    (``none``/``direct`` disables).
+4. A proxy saved for the device  -- only if you gave ``--proxy`` when
+                                    pairing that device.
+5. **Auto (the normal case).**  Try a direct connection first -- that
+   is all an ordinary machine on the tailnet needs.  If the direct
+   connection cannot be opened *and* the target is a Tailscale address
+   (100.64.0.0/10 or *.ts.net) *and* ``HTTPS_PROXY`` is set in the
+   environment, retry through an HTTP CONNECT proxy derived from
+   ``HTTPS_PROXY``: same host and credentials, port
+   ``TECHSEBA_BRIDGE_PROXY_PORT`` if set, otherwise **3130** (the
+   tailnet-proxy port on Ido's VM).  Whichever route worked is
+   remembered per device, so later commands try it first and only
+   fall back if it stops working.  No forwarder process is involved;
+   the CONNECT tunnel is opened by this client itself, per request.
+
+Fallback happens only when *opening* the connection fails.  Once a
+request has been sent it is never replayed on another route, so a
+click or a keystroke can never happen twice.
+
+Screenshots and coordinates (made for an AI)
+--------------------------------------------
+``screenshot`` saves the PNG plus a small sidecar ``<file>.png.json``
+with the real screen size/origin and the image size.  If you are
+looking at that image, do not do arithmetic: pass the pixel you see
+in the image and let the client convert it::
+
+    bridge.py screenshot -o shot.png
+    bridge.py click --from-image shot.png 412 288
+
+``--from-image`` works the same way for move / scroll / drag.
+Without it, coordinates are absolute virtual-screen pixels.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import http.client
+import ipaddress
+import json
+import os
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+VERSION = "1.0.0"
+DEFAULT_PORT = 8765
+DEFAULT_TAILNET_PROXY_PORT = 3130
+TAILNET = ipaddress.ip_network("100.64.0.0/10")
+MAX_FILE_BYTES = 100 * 1024 * 1024
+CONNECT_TIMEOUT = 2.5  # seconds, for the first (possibly doomed) attempt
+
+
+class BridgeError(Exception):
+    """An error worth showing the user as one clear message."""
+
+
+# --------------------------------------------------------------------------
+# Profiles
+# --------------------------------------------------------------------------
+
+def profiles_path() -> Path:
+    override = os.environ.get("TECHSEBA_BRIDGE_PROFILES")
+    if override:
+        return Path(override).expanduser()
+    base = os.environ.get("XDG_CONFIG_HOME")
+    root = Path(base).expanduser() if base else Path.home() / ".config"
+    return root / "techseba-bridge" / "profiles.json"
+
+
+def load_profiles() -> dict:
+    path = profiles_path()
+    if not path.exists():
+        return {"default": None, "devices": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BridgeError(f"Cannot read profiles file {path}: {exc}") from exc
+    data.setdefault("default", None)
+    data.setdefault("devices", {})
+    return data
+
+
+def save_profiles(data: dict) -> None:
+    path = profiles_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    # Write via a temp file in the same directory, 0600 from the start,
+    # so the token is never briefly world-readable and a crash cannot
+    # leave a half-written profiles file.
+    tmp = path.with_suffix(".json.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def get_device(data: dict, name: str | None) -> tuple[str, dict]:
+    devices = data["devices"]
+    if name is None:
+        name = data.get("default")
+        if name is None or name not in devices:
+            if len(devices) == 1:
+                name = next(iter(devices))
+            elif not devices:
+                raise BridgeError(
+                    "No PC paired yet. Run the installer on the Windows PC, "
+                    "then:  bridge.py pair <name> <tailscale-ip> <code>"
+                )
+            else:
+                raise BridgeError(
+                    "Several PCs are paired and no default is set. "
+                    "Use --device <name> or:  bridge.py use <name>\n"
+                    "Paired: " + ", ".join(sorted(devices))
+                )
+    if name not in devices:
+        raise BridgeError(
+            f"No paired PC named {name!r}. "
+            + ("Paired: " + ", ".join(sorted(devices)) if devices
+               else "Nothing is paired yet.")
+        )
+    return name, devices[name]
+
+
+# --------------------------------------------------------------------------
+# Addresses and proxies
+# --------------------------------------------------------------------------
+
+def parse_host(value: str, default_port: int = DEFAULT_PORT) -> tuple[str, int]:
+    """Accept ``100.101.102.103``, ``host:8765``, ``http://host:8765/``."""
+    text = value.strip()
+    if "://" in text:
+        parsed = urllib.parse.urlsplit(text)
+        if not parsed.hostname:
+            raise BridgeError(f"Cannot understand address {value!r}")
+        return parsed.hostname, parsed.port or default_port
+    text = text.rstrip("/")
+    if text.startswith("["):  # [ipv6] or [ipv6]:port
+        end = text.find("]")
+        if end == -1:
+            raise BridgeError(f"Cannot understand address {value!r}")
+        host, rest = text[1:end], text[end + 1:]
+        port = int(rest[1:]) if rest.startswith(":") and rest[1:] else default_port
+        return host, port
+    if text.count(":") == 1:
+        host, _, port_text = text.partition(":")
+        try:
+            return host, int(port_text)
+        except ValueError:
+            raise BridgeError(f"Cannot understand port in {value!r}") from None
+    if not text:
+        raise BridgeError("Empty address")
+    return text, default_port
+
+
+class Proxy:
+    def __init__(self, host: str, port: int, username: str | None = None,
+                 password: str | None = None):
+        self.host = host
+        self.port = port
+        self.username = username
+        self.password = password
+
+    def describe(self) -> str:
+        """Host:port only -- credentials are never printed."""
+        return f"{self.host}:{self.port}"
+
+    def auth_header(self) -> dict:
+        if self.username is None:
+            return {}
+        raw = f"{self.username}:{self.password or ''}".encode()
+        return {"Proxy-Authorization": "Basic " + base64.b64encode(raw).decode()}
+
+
+def parse_proxy(value: str) -> Proxy:
+    text = value.strip()
+    if "://" not in text:
+        text = "http://" + text
+    parsed = urllib.parse.urlsplit(text)
+    if not parsed.hostname:
+        raise BridgeError("Cannot understand the proxy address "
+                          "(expected http://[user:pass@]host:port)")
+    return Proxy(
+        parsed.hostname,
+        parsed.port or 3128,
+        urllib.parse.unquote(parsed.username) if parsed.username else None,
+        urllib.parse.unquote(parsed.password) if parsed.password else None,
+    )
+
+
+def is_tailnet_host(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host) in TAILNET
+    except ValueError:
+        return host.lower().endswith(".ts.net")
+
+
+def derived_tailnet_proxy(host: str, environ=None) -> Proxy | None:
+    """The VM case: HTTPS_PROXY exists, tailnet traffic goes to port 3130.
+
+    Same proxy host and credentials as HTTPS_PROXY; the port is
+    TECHSEBA_BRIDGE_PROXY_PORT if set, otherwise 3130.  Returns None
+    when there is nothing sensible to derive.
+    """
+    env = os.environ if environ is None else environ
+    if not is_tailnet_host(host):
+        return None
+    raw = env.get("HTTPS_PROXY") or env.get("https_proxy")
+    if not raw:
+        return None
+    try:
+        proxy = parse_proxy(raw)
+    except BridgeError:
+        return None
+    port_text = env.get("TECHSEBA_BRIDGE_PROXY_PORT")
+    if port_text:
+        try:
+            proxy.port = int(port_text)
+        except ValueError:
+            raise BridgeError(
+                f"TECHSEBA_BRIDGE_PROXY_PORT is not a number: {port_text!r}"
+            ) from None
+    else:
+        proxy.port = DEFAULT_TAILNET_PROXY_PORT
+    return proxy
+
+
+# --------------------------------------------------------------------------
+# HTTP client
+# --------------------------------------------------------------------------
+
+class Client:
+    def __init__(self, host: str, port: int = DEFAULT_PORT,
+                 token: str | None = None, timeout: float = 30.0,
+                 explicit_proxy: Proxy | None = None,
+                 proxy_disabled: bool = False,
+                 preferred_mode: str | None = None,
+                 on_mode=None):
+        self.host = host
+        self.port = port
+        self.token = token
+        self.timeout = timeout
+        self.explicit_proxy = explicit_proxy
+        self.proxy_disabled = proxy_disabled
+        self.preferred_mode = preferred_mode
+        self.on_mode = on_mode          # called with the route that worked
+        self.last_mode: str | None = None
+
+    # -- route selection ---------------------------------------------------
+
+    def _attempts(self) -> list[tuple[str, Proxy | None]]:
+        if self.proxy_disabled:
+            return [("direct", None)]
+        if self.explicit_proxy is not None:
+            return [("proxy", self.explicit_proxy)]
+        attempts: list[tuple[str, Proxy | None]] = [("direct", None)]
+        auto = derived_tailnet_proxy(self.host)
+        if auto is not None:
+            attempts.append(("proxy-auto", auto))
+        if self.preferred_mode == "proxy-auto" and len(attempts) > 1:
+            attempts.reverse()  # known-good route first, other as fallback
+        return attempts
+
+    def _connect(self, mode: str, proxy: Proxy | None,
+                 connect_timeout: float) -> http.client.HTTPConnection:
+        if proxy is None:
+            conn = http.client.HTTPConnection(self.host, self.port,
+                                              timeout=connect_timeout)
+        else:
+            conn = http.client.HTTPConnection(proxy.host, proxy.port,
+                                              timeout=connect_timeout)
+            # HTTP CONNECT tunnel, opened by us -- no forwarder process.
+            conn.set_tunnel(self.host, self.port, headers=proxy.auth_header())
+        conn.connect()  # raises here, before any request bytes are sent
+        if conn.sock is not None:
+            conn.sock.settimeout(self.timeout)
+        return conn
+
+    def _open(self) -> http.client.HTTPConnection:
+        attempts = self._attempts()
+        problems = []
+        for index, (mode, proxy) in enumerate(attempts):
+            # A doomed first attempt should fail fast; the last one gets
+            # the caller's full timeout.
+            connect_timeout = (self.timeout if index == len(attempts) - 1
+                               else min(self.timeout, CONNECT_TIMEOUT))
+            try:
+                conn = self._connect(mode, proxy, connect_timeout)
+            except (OSError, http.client.HTTPException) as exc:
+                where = ("direct" if proxy is None
+                         else f"via proxy {proxy.describe()}")
+                problems.append(f"{where}: {exc.__class__.__name__}: {exc}")
+                continue
+            self.last_mode = mode
+            if self.on_mode is not None:
+                self.on_mode(mode)
+            return conn
+        raise BridgeError(
+            f"Cannot reach the PC at {self.host}:{self.port}.\n"
+            + "\n".join("  - " + p for p in problems)
+            + "\nMost likely, in order:\n"
+              "  1. The PC is off, asleep, or not logged in to Windows.\n"
+              "  2. Tailscale is off on the PC (or signed in to another account).\n"
+              "  3. Techseba Bridge is not running there -- the owner can "
+              "double-click\n     'Techseba Bridge - Start' on the desktop.\n"
+              "  4. The Tailscale IP changed -- check it in the Tailscale app "
+              "on the PC."
+        )
+
+    # -- requests ----------------------------------------------------------
+
+    def request(self, method: str, path: str, body: bytes | None = None,
+                json_body=None, auth: bool = True,
+                content_type: str | None = None):
+        headers = {"Accept": "application/json, */*",
+                   "User-Agent": f"techseba-bridge-client/{VERSION}"}
+        if auth:
+            if not self.token:
+                raise BridgeError("This PC is not paired yet (no token).")
+            headers["Authorization"] = f"Bearer {self.token}"
+        if json_body is not None:
+            body = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+            content_type = "application/json; charset=utf-8"
+        if content_type:
+            headers["Content-Type"] = content_type
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+
+        conn = self._open()
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            response = conn.getresponse()
+            data = response.read()
+            response_headers = {k.lower(): v for k, v in response.getheaders()}
+            status = response.status
+        except (OSError, http.client.HTTPException) as exc:
+            # The request may already have reached the PC, so this is
+            # reported, never silently retried.
+            raise BridgeError(
+                f"Connection to {self.host}:{self.port} broke during the "
+                f"request ({exc.__class__.__name__}: {exc}). The action may "
+                "or may not have happened -- take a screenshot to check "
+                "before repeating it."
+            ) from exc
+        finally:
+            conn.close()
+
+        if status >= 400:
+            message = ""
+            try:
+                message = str(json.loads(data.decode("utf-8", "replace"))
+                              .get("error", ""))
+            except (json.JSONDecodeError, AttributeError):
+                message = data.decode("utf-8", "replace").strip()[:300]
+            raise BridgeError(self._explain(status, message, path))
+        return status, response_headers, data
+
+    def _explain(self, status: int, message: str, path: str) -> str:
+        hint = ""
+        if status == 401:
+            hint = ("\nThe token was not accepted. Pairing again on the PC "
+                    "revokes the old client -- ask the owner to start the "
+                    "bridge in pairing mode and give you the new code, then "
+                    "run 'bridge.py pair' again.")
+        elif status == 403 and path.startswith("/command"):
+            hint = ("\nCommands are off on that PC (the safe default). Only "
+                    "the owner can turn them on, in the installer or in "
+                    "config.json on the PC itself.")
+        elif status == 403:
+            hint = ("\nThe owner may have paused the bridge "
+                    "('Techseba Bridge - Pause' on the desktop). Health and "
+                    "info still answer while paused; actions wait until the "
+                    "owner resumes it.")
+        elif status == 409:
+            hint = "\nUse --overwrite if replacing the file is really intended."
+        elif status == 413:
+            hint = "\nThe limit is 100 MB per file."
+        elif status == 429:
+            hint = ("\nToo many attempts. Pairing closes after 5 wrong "
+                    "codes; the owner starts pairing again on the PC.")
+        return f"PC said {status}: {message or '(no message)'}{hint}"
+
+    def get_json(self, path: str, auth: bool = True):
+        _, _, data = self.request("GET", path, auth=auth)
+        return _decode_json(data, path)
+
+    def post_json(self, path: str, payload: dict, auth: bool = True):
+        _, _, data = self.request("POST", path, json_body=payload, auth=auth)
+        return _decode_json(data, path) if data.strip() else {"ok": True}
+
+
+def _decode_json(data: bytes, path: str):
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BridgeError(f"The PC answered {path} with something that is "
+                          f"not JSON ({len(data)} bytes). Is something else "
+                          "listening on that port?") from exc
+
+
+def make_client(args, device: dict | None = None, host: str | None = None,
+                port: int | None = None, on_mode=None) -> Client:
+    """Resolve proxy precedence (see module docstring) and build a Client."""
+    device = device or {}
+    explicit: Proxy | None = None
+    disabled = bool(getattr(args, "no_proxy", False))
+
+    if not disabled:
+        if getattr(args, "proxy", None):
+            explicit = parse_proxy(args.proxy)
+        elif os.environ.get("TECHSEBA_BRIDGE_PROXY"):
+            raw = os.environ["TECHSEBA_BRIDGE_PROXY"].strip()
+            if raw.lower() in ("none", "direct", "off", "0"):
+                disabled = True
+            else:
+                explicit = parse_proxy(raw)
+        elif device.get("proxy"):
+            explicit = parse_proxy(device["proxy"])
+
+    return Client(
+        host=host or device["host"],
+        port=port or device.get("port", DEFAULT_PORT),
+        token=device.get("token"),
+        timeout=args.timeout if getattr(args, "timeout", None) else 30.0,
+        explicit_proxy=explicit,
+        proxy_disabled=disabled,
+        preferred_mode=device.get("connection"),
+        on_mode=on_mode,
+    )
+
+
+def client_for(args) -> tuple[str, dict, Client]:
+    data = load_profiles()
+    name, device = get_device(data, args.device)
+
+    def remember(mode: str) -> None:
+        # Only the auto routes are remembered, and only the route name --
+        # never proxy credentials derived from the environment.
+        if mode in ("direct", "proxy-auto") and device.get("connection") != mode:
+            device["connection"] = mode
+            try:
+                save_profiles(data)
+            except OSError:
+                pass  # a read-only config must not break the command
+
+    return name, device, make_client(args, device, on_mode=remember)
+
+
+# --------------------------------------------------------------------------
+# Screenshot coordinates
+# --------------------------------------------------------------------------
+
+def sidecar_path(image: Path) -> Path:
+    return image.with_name(image.name + ".json")
+
+
+def load_sidecar(value: str) -> dict:
+    path = Path(value).expanduser()
+    candidate = path if path.suffix == ".json" else sidecar_path(path)
+    if not candidate.exists():
+        raise BridgeError(
+            f"No screenshot metadata at {candidate}. Take the screenshot "
+            "with 'bridge.py screenshot -o shot.png' (it writes "
+            "shot.png.json beside the image), then use --from-image shot.png."
+        )
+    try:
+        meta = json.loads(candidate.read_text(encoding="utf-8"))
+        for key in ("screen_width", "screen_height", "image_width",
+                    "image_height"):
+            meta[key] = int(meta[key])
+        meta["screen_x"] = int(meta.get("screen_x", 0))
+        meta["screen_y"] = int(meta.get("screen_y", 0))
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise BridgeError(f"Bad screenshot metadata {candidate}: {exc}") from exc
+    if meta["image_width"] <= 0 or meta["image_height"] <= 0:
+        raise BridgeError(f"Bad screenshot metadata {candidate}: image size is zero")
+    return meta
+
+
+def image_to_screen(meta: dict, x: float, y: float) -> tuple[int, int]:
+    """Pixel seen in the (possibly downscaled) image -> screen pixel."""
+    return (
+        meta["screen_x"] + round(x * meta["screen_width"] / meta["image_width"]),
+        meta["screen_y"] + round(y * meta["screen_height"] / meta["image_height"]),
+    )
+
+
+def coords(args, *pairs: tuple[float, float]) -> list[tuple[int, int]]:
+    if not getattr(args, "from_image", None):
+        return [(round(x), round(y)) for x, y in pairs]
+    meta = load_sidecar(args.from_image)
+    converted = []
+    for x, y in pairs:
+        if not (0 <= x <= meta["image_width"] and 0 <= y <= meta["image_height"]):
+            print(f"warning: ({x:g}, {y:g}) is outside the "
+                  f"{meta['image_width']}x{meta['image_height']} image",
+                  file=sys.stderr)
+        converted.append(image_to_screen(meta, x, y))
+    return converted
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+def cmd_pair(args) -> int:
+    host, port = parse_host(args.host)
+    client = make_client(args, {}, host=host, port=port)
+    health = client.get_json("/health", auth=False)
+    if health.get("name") != "techseba-bridge":
+        raise BridgeError(f"{host}:{port} answered, but it is not Techseba "
+                          f"Bridge (health: {health!r}). Check the IP and port.")
+    if not health.get("pairing_open"):
+        raise BridgeError(
+            "The PC is reachable but pairing is not open. The code lasts "
+            "10 minutes and closes after 5 wrong attempts -- ask the owner "
+            "to start 'Techseba Bridge - Pair' (or restart the bridge with "
+            "--pair) and send the fresh code."
+        )
+    result = client.post_json("/pair", {"code": args.code.strip().upper(),
+                                        "client_name": args.client_name},
+                              auth=False)
+    token = result.get("token")
+    if not token:
+        raise BridgeError("Pairing answered without a token; nothing saved.")
+
+    data = load_profiles()
+    device = {"host": host, "port": port, "token": token,
+              "paired_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+              "device": result.get("device") or {}}
+    if client.last_mode in ("direct", "proxy-auto"):
+        device["connection"] = client.last_mode
+    if args.proxy:
+        # Only a proxy the user typed themselves is saved (0600 file).
+        # The auto route is re-derived from the environment each time,
+        # so VM proxy credentials never land on disk here.
+        device["proxy"] = args.proxy
+    data["devices"][args.name] = device
+    if not args.no_default:
+        data["default"] = args.name
+    save_profiles(data)
+
+    info = device["device"]
+    label = info.get("hostname") or host
+    print(f"Paired {args.name!r} -> {label} ({host}:{port})"
+          + ("  [default]" if data["default"] == args.name else ""))
+    print(f"Route that worked: {client.last_mode or 'direct'}"
+          + (" (auto tailnet proxy; nothing to configure)"
+             if client.last_mode == "proxy-auto" else ""))
+    print("Try:  bridge.py info   then   bridge.py screenshot -o shot.png")
+    return 0
+
+
+def cmd_devices(args) -> int:
+    data = load_profiles()
+    if not data["devices"]:
+        print("No PC paired yet.  bridge.py pair <name> <tailscale-ip> <code>")
+        return 0
+    for name in sorted(data["devices"]):
+        d = data["devices"][name]
+        mark = "*" if data.get("default") == name else " "
+        hostname = (d.get("device") or {}).get("hostname", "")
+        route = d.get("connection") or ("proxy (saved)" if d.get("proxy") else "auto")
+        print(f"{mark} {name:<16} {d['host']}:{d.get('port', DEFAULT_PORT)}"
+              f"  {hostname}  route={route}")
+    print("\n* = default. Tokens are in "
+          f"{profiles_path()} (0600) and are never shown.")
+    return 0
+
+
+def cmd_use(args) -> int:
+    data = load_profiles()
+    name, _ = get_device(data, args.name)
+    data["default"] = name
+    save_profiles(data)
+    print(f"Default PC is now {name!r}.")
+    return 0
+
+
+def cmd_forget(args) -> int:
+    data = load_profiles()
+    name, _ = get_device(data, args.name)
+    del data["devices"][name]
+    if data.get("default") == name:
+        data["default"] = next(iter(data["devices"]), None)
+    save_profiles(data)
+    print(f"Forgot {name!r} locally. The PC still trusts that token until "
+          "the owner pairs again or uninstalls -- pairing again is the "
+          "real revoke.")
+    return 0
+
+
+def cmd_health(args) -> int:
+    if args.host:
+        host, port = parse_host(args.host)
+        client = make_client(args, {}, host=host, port=port)
+        label = f"{host}:{port}"
+    else:
+        name, device, client = client_for(args)
+        label = f"{name} ({device['host']}:{device.get('port', DEFAULT_PORT)})"
+    health = client.get_json("/health", auth=False)
+    print(f"{label}: reachable via {client.last_mode or 'direct'}")
+    print(json.dumps(health, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_info(args) -> int:
+    name, _, client = client_for(args)
+    info = client.get_json("/info")
+    print(f"# {name} (via {client.last_mode or 'direct'})")
+    print(json.dumps(info, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_screenshot(args) -> int:
+    name, _, client = client_for(args)
+    path = "/screenshot"
+    if args.max_width:
+        path += "?" + urllib.parse.urlencode({"max_width": args.max_width})
+    _, headers, data = client.request("GET", path)
+    if not data.startswith(b"\x89PNG"):
+        raise BridgeError(f"The PC sent {len(data)} bytes that are not a PNG.")
+
+    out = Path(args.output).expanduser() if args.output else Path(
+        time.strftime("bridge-screenshot-%Y%m%d-%H%M%S.png"))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
+
+    def header(key, default=None):
+        value = headers.get(key)
+        return int(value) if value is not None else default
+
+    meta = {
+        "device": name,
+        "taken_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "screen_width": header("x-screen-width"),
+        "screen_height": header("x-screen-height"),
+        "screen_x": header("x-screen-x", 0),
+        "screen_y": header("x-screen-y", 0),
+        "image_width": header("x-image-width"),
+        "image_height": header("x-image-height"),
+    }
+    if None in (meta["screen_width"], meta["screen_height"],
+                meta["image_width"], meta["image_height"]):
+        print(f"Saved {out} ({len(data)} bytes), but the agent sent no "
+              "size headers, so no sidecar was written and --from-image "
+              "cannot be used for this shot.")
+        return 0
+    meta["scale"] = meta["screen_width"] / meta["image_width"]
+    sidecar_path(out).write_text(json.dumps(meta, indent=2) + "\n",
+                                 encoding="utf-8")
+    print(f"Saved {out} ({len(data)} bytes) + {sidecar_path(out).name}")
+    print(f"Screen {meta['screen_width']}x{meta['screen_height']} at "
+          f"({meta['screen_x']}, {meta['screen_y']}); "
+          f"image {meta['image_width']}x{meta['image_height']}; "
+          f"scale {meta['scale']:.4g} screen px per image px")
+    print(f"Click what you see, no arithmetic:  "
+          f"bridge.py click --from-image {out} <image-x> <image-y>")
+    return 0
+
+
+def _button(args) -> str:
+    if getattr(args, "right", False):
+        return "right"
+    if getattr(args, "middle", False):
+        return "middle"
+    return "left"
+
+
+def cmd_click(args) -> int:
+    _, _, client = client_for(args)
+    (x, y), = coords(args, (args.x, args.y))
+    count = 2 if args.double else args.count
+    client.post_json("/mouse/click", {"x": x, "y": y,
+                                      "button": _button(args), "count": count})
+    print(f"Clicked {_button(args)} x{count} at screen ({x}, {y})")
+    return 0
+
+
+def cmd_move(args) -> int:
+    _, _, client = client_for(args)
+    (x, y), = coords(args, (args.x, args.y))
+    client.post_json("/mouse/move", {"x": x, "y": y})
+    print(f"Moved to screen ({x}, {y})")
+    return 0
+
+
+def cmd_scroll(args) -> int:
+    _, _, client = client_for(args)
+    (x, y), = coords(args, (args.x, args.y))
+    client.post_json("/mouse/scroll", {"x": x, "y": y, "amount": args.amount})
+    direction = "down" if args.amount > 0 else "up"
+    print(f"Scrolled {direction} {abs(args.amount)} notch(es) at ({x}, {y})")
+    return 0
+
+
+def cmd_drag(args) -> int:
+    _, _, client = client_for(args)
+    (x1, y1), (x2, y2) = coords(args, (args.x1, args.y1), (args.x2, args.y2))
+    client.post_json("/mouse/drag", {"x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                                     "button": _button(args)})
+    print(f"Dragged ({x1}, {y1}) -> ({x2}, {y2})")
+    return 0
+
+
+def cmd_type(args) -> int:
+    _, _, client = client_for(args)
+    text = " ".join(args.text)
+    client.post_json("/keyboard/type", {"text": text})
+    print(f"Typed {len(text)} character(s)")  # never echo the text itself
+    return 0
+
+
+def cmd_key(args) -> int:
+    _, _, client = client_for(args)
+    modifiers = [m for m in ("ctrl", "shift", "alt", "win")
+                 if getattr(args, m)]
+    client.post_json("/keyboard/key", {"key": args.key.lower(),
+                                       "modifiers": modifiers})
+    print("Pressed " + "+".join(modifiers + [args.key.lower()]))
+    return 0
+
+
+def cmd_open(args) -> int:
+    _, _, client = client_for(args)
+    target = " ".join(args.target)
+    client.post_json("/open", {"target": target})
+    print(f"Opened {target}")
+    return 0
+
+
+def cmd_ls(args) -> int:
+    _, _, client = client_for(args)
+    path = "/files"
+    if args.path:
+        path += "?" + urllib.parse.urlencode({"path": args.path})
+    result = client.get_json(path)
+    print(result.get("path", args.path or "(home)"))
+    entries = result.get("entries") or []
+    for entry in sorted(entries, key=lambda e: (not e.get("is_dir"),
+                                                str(e.get("name", "")).lower())):
+        if entry.get("is_dir"):
+            print(f"  [dir]  {entry.get('name')}\\")
+        else:
+            size = entry.get("size")
+            shown = f"{size:>12,}" if isinstance(size, int) else " " * 12
+            print(f"  {shown}  {entry.get('name')}"
+                  + (f"   {entry['modified']}" if entry.get("modified") else ""))
+    print(f"({len(entries)} entries)")
+    return 0
+
+
+def cmd_download(args) -> int:
+    _, _, client = client_for(args)
+    local = Path(args.local).expanduser()
+    if local.is_dir():
+        # Windows paths use backslashes; take the last component either way.
+        local = local / args.remote.replace("\\", "/").rstrip("/").split("/")[-1]
+    _, _, data = client.request(
+        "GET", "/files/download?" + urllib.parse.urlencode({"path": args.remote}))
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_bytes(data)
+    print(f"Downloaded {args.remote} -> {local} ({len(data):,} bytes)")
+    return 0
+
+
+def cmd_upload(args) -> int:
+    local = Path(args.local).expanduser()
+    if not local.is_file():
+        raise BridgeError(f"No such local file: {local}")
+    size = local.stat().st_size
+    if size > MAX_FILE_BYTES:
+        raise BridgeError(f"{local} is {size:,} bytes; the limit is 100 MB.")
+    _, _, client = client_for(args)
+    query = {"path": args.remote}
+    if args.overwrite:
+        query["overwrite"] = "1"
+    client.request("POST", "/files/upload?" + urllib.parse.urlencode(query),
+                   body=local.read_bytes(),
+                   content_type="application/octet-stream")
+    print(f"Uploaded {local} -> {args.remote} ({size:,} bytes)")
+    return 0
+
+
+def cmd_run(args) -> int:
+    name, device, _ = client_for(args)
+    if not args.timeout:
+        args.timeout = args.command_timeout + 15  # outlive the command
+    client = make_client(args, device)
+    result = client.post_json("/command", {
+        "command": " ".join(args.command),
+        "timeout": args.command_timeout,
+        "cwd": args.cwd,
+    })
+    if result.get("stdout"):
+        sys.stdout.write(result["stdout"])
+        if not result["stdout"].endswith("\n"):
+            sys.stdout.write("\n")
+    if result.get("stderr"):
+        sys.stderr.write(result["stderr"])
+        if not result["stderr"].endswith("\n"):
+            sys.stderr.write("\n")
+    code = result.get("exit_code")
+    print(f"# {name}: exit code {code}", file=sys.stderr)
+    return int(code) if isinstance(code, int) and 0 <= code <= 125 else (
+        0 if code == 0 else 1)
+
+
+def cmd_log(args) -> int:
+    _, _, client = client_for(args)
+    result = client.get_json("/log?" + urllib.parse.urlencode(
+        {"lines": args.lines}))
+    entries = result if isinstance(result, list) else (
+        result.get("entries") or result.get("log") or result.get("lines")
+        or [])
+    if not entries:
+        print(json.dumps(result, indent=2, ensure_ascii=False)
+              if result else "(log is empty)")
+        return 0
+    for entry in entries:
+        print(entry if isinstance(entry, str)
+              else json.dumps(entry, ensure_ascii=False))
+    return 0
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--device", metavar="NAME",
+                        help="paired PC to use (default: the remembered one)")
+    common.add_argument("--proxy", metavar="URL",
+                        help="HTTP CONNECT proxy, e.g. http://host:3130. "
+                             "Normally unnecessary: direct is tried first, "
+                             "then the tailnet proxy derived from HTTPS_PROXY")
+    common.add_argument("--no-proxy", action="store_true",
+                        help="direct connection only, never a proxy")
+    common.add_argument("--timeout", type=float, metavar="SECONDS",
+                        help="request timeout (default 30)")
+
+    from_image = argparse.ArgumentParser(add_help=False)
+    from_image.add_argument(
+        "--from-image", metavar="SHOT.PNG",
+        help="coordinates are pixels in this screenshot image, not screen "
+             "pixels; converted using SHOT.PNG.json (written by "
+             "'screenshot'). This is the easy, exact way to click what "
+             "you see")
+
+    parser = argparse.ArgumentParser(
+        prog="bridge.py",
+        description="Techseba Bridge client: control your own paired "
+                    "Windows PC over Tailscale. No proxy, tunnel or "
+                    "forwarder to set up by hand -- direct is tried first, "
+                    "and on a VM that only reaches the tailnet through a "
+                    "proxy, the tailnet proxy is derived automatically "
+                    "from HTTPS_PROXY (port 3130, or "
+                    "TECHSEBA_BRIDGE_PROXY_PORT).",
+        epilog="Typical first run:\n"
+               "  bridge.py pair pc2 100.101.102.103 K7QX-4M2P\n"
+               "  bridge.py info\n"
+               "  bridge.py screenshot -o shot.png\n"
+               "  bridge.py click --from-image shot.png 412 288\n"
+               "  bridge.py type \"হ্যালো\"   &&   bridge.py key enter\n"
+               "  bridge.py open https://example.com\n",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version",
+                        version=f"techseba-bridge client {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("pair", parents=[common],
+                       help="pair with a PC using the code on its screen")
+    p.add_argument("name", help="short name you choose, e.g. pc2")
+    p.add_argument("host", help="Tailscale IP or name, optionally :port "
+                                "(default port 8765)")
+    p.add_argument("code", help="one-time code shown on the PC, e.g. K7QX-4M2P")
+    p.add_argument("--client-name", default="Ido",
+                   help="name shown in the PC's log (default: Ido)")
+    p.add_argument("--no-default", action="store_true",
+                   help="do not make this the default PC")
+    p.set_defaults(func=cmd_pair)
+
+    p = sub.add_parser("devices", parents=[common], help="list paired PCs")
+    p.set_defaults(func=cmd_devices)
+    p = sub.add_parser("use", parents=[common], help="make a PC the default")
+    p.add_argument("name"); p.set_defaults(func=cmd_use)
+    p = sub.add_parser("forget", parents=[common],
+                       help="forget a PC locally (pair again on the PC to "
+                            "really revoke)")
+    p.add_argument("name"); p.set_defaults(func=cmd_forget)
+
+    p = sub.add_parser("health", parents=[common],
+                       help="is it reachable? (no auth; optional host "
+                            "before pairing)")
+    p.add_argument("host", nargs="?", help="host[:port]; default: paired PC")
+    p.set_defaults(func=cmd_health)
+
+    p = sub.add_parser("info", parents=[common],
+                       help="hostname, screen, capabilities")
+    p.set_defaults(func=cmd_info)
+
+    p = sub.add_parser("screenshot", parents=[common],
+                       help="save a PNG + .json sidecar for --from-image")
+    p.add_argument("-o", "--output", metavar="FILE.PNG")
+    p.add_argument("--max-width", type=int, metavar="PX",
+                   help="ask the PC to downscale to at most this width "
+                        "(e.g. 1600); --from-image still clicks exactly")
+    p.set_defaults(func=cmd_screenshot)
+
+    p = sub.add_parser("click", parents=[common, from_image], help="click")
+    p.add_argument("x", type=float); p.add_argument("y", type=float)
+    p.add_argument("--right", action="store_true")
+    p.add_argument("--middle", action="store_true")
+    p.add_argument("--double", action="store_true")
+    p.add_argument("--count", type=int, default=1)
+    p.set_defaults(func=cmd_click)
+
+    p = sub.add_parser("move", parents=[common, from_image],
+                       help="move the mouse without clicking")
+    p.add_argument("x", type=float); p.add_argument("y", type=float)
+    p.set_defaults(func=cmd_move)
+
+    p = sub.add_parser("scroll", parents=[common, from_image],
+                       help="scroll at a point (positive amount = down, "
+                            "in wheel notches)")
+    p.add_argument("x", type=float); p.add_argument("y", type=float)
+    p.add_argument("amount", type=int, help="notches; 3 = a few lines down, "
+                                             "-3 = up")
+    p.set_defaults(func=cmd_scroll)
+
+    p = sub.add_parser("drag", parents=[common, from_image], help="drag")
+    for arg in ("x1", "y1", "x2", "y2"):
+        p.add_argument(arg, type=float)
+    p.add_argument("--right", action="store_true")
+    p.set_defaults(func=cmd_drag)
+
+    p = sub.add_parser("type", parents=[common],
+                       help="type Unicode text (Bengali included; the text "
+                            "itself is never logged)")
+    p.add_argument("text", nargs="+")
+    p.set_defaults(func=cmd_type)
+
+    p = sub.add_parser("key", parents=[common],
+                       help="press a key: enter, tab, esc, space, f5, a, ...")
+    p.add_argument("key")
+    for mod in ("ctrl", "shift", "alt", "win"):
+        p.add_argument(f"--{mod}", action="store_true")
+    p.set_defaults(func=cmd_key)
+
+    p = sub.add_parser("open", parents=[common],
+                       help="open a URL, a path, or a program name")
+    p.add_argument("target", nargs="+")
+    p.set_defaults(func=cmd_open)
+
+    p = sub.add_parser("ls", parents=[common], help="list a folder on the PC")
+    p.add_argument("path", nargs="?", help=r"e.g. C:\Users\Imran\Desktop "
+                                           "(default: home)")
+    p.set_defaults(func=cmd_ls)
+
+    p = sub.add_parser("download", parents=[common],
+                       help="download a file (max 100 MB)")
+    p.add_argument("remote"); p.add_argument("local")
+    p.set_defaults(func=cmd_download)
+
+    p = sub.add_parser("upload", parents=[common],
+                       help="upload a file (max 100 MB, never overwrites "
+                            "unless asked)")
+    p.add_argument("local"); p.add_argument("remote")
+    p.add_argument("--overwrite", action="store_true")
+    p.set_defaults(func=cmd_upload)
+
+    p = sub.add_parser("run", parents=[common],
+                       help="run a command -- only if the owner enabled "
+                            "commands on the PC (off by default)")
+    p.add_argument("command", nargs="+")
+    p.add_argument("--command-timeout", type=int, default=60, metavar="SECONDS")
+    p.add_argument("--cwd", help="working folder on the PC")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("log", parents=[common],
+                       help="recent audit log from the PC")
+    p.add_argument("--lines", type=int, default=50)
+    p.set_defaults(func=cmd_log)
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except BridgeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
