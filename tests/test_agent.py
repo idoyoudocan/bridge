@@ -78,7 +78,7 @@ class RunningAgent:
     def pair(self):
         code = self.agent.open_pairing()
         status, _, payload = self.json("POST", "/pair", token=None,
-                                       body={"code": code, "client_name": "Ido"})
+                                       body={"code": code, "client_name": "AI assistant"})
         assert status == 200, payload
         self.token = payload["token"]
         return payload
@@ -240,7 +240,7 @@ class TestPairing(AgentTestCase):
         code = self.r.agent.open_pairing()
         status, _, payload = self.r.json(
             "POST", "/pair", token=None,
-            body={"code": code.replace("-", " ").lower(), "client_name": "Ido"})
+            body={"code": code.replace("-", " ").lower(), "client_name": "AI assistant"})
         self.assertEqual(status, 200, payload)
 
     def test_wrong_code_then_attempts_exhausted(self):

@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import getpass
 import hashlib
 import hmac
@@ -71,9 +72,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 NAME = "techseba-bridge"
 DEFAULT_PORT = 8765
+
+# Exit codes are part of the installer-facing interface; keep them stable.
+#   0  stopped normally
+#   1  could not start for another explained reason (no Tailscale, no desktop)
+#   2  bad command line / bad port (argparse uses 2 too)
+#   3  BIND FAILED: the port is taken or the address cannot be listened on.
+#      The agent did NOT start and --code-file was NOT created, so an
+#      installer must show a failure -- never a pairing code, never "done".
+#   4  --code-file was asked for but could not be written; the agent stops
+#      and frees the port rather than running in a half-set-up state.
+EXIT_BIND_FAILED = 3
+EXIT_CODE_FILE_FAILED = 4
 
 TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
 LOOPBACK_IPS = {"127.0.0.1", "::1"}
@@ -160,6 +173,77 @@ def utf16_code_units(text: str) -> list[int]:
     """UTF-16 code units of *text* (astral characters give a surrogate pair)."""
     raw = text.encode("utf-16-le")
     return list(struct.unpack(f"<{len(raw) // 2}H", raw)) if raw else []
+
+
+def console_text(text: str, plain_console: bool = False) -> str:
+    """Screen text, ASCII-only in plain mode.
+
+    The legacy Windows console mangles Bengali conjuncts (যুক্তাক্ষর) even
+    when the bytes are correct UTF-8, so ``--plain-console`` messages are
+    written in clear English to begin with.  This is the backstop for the
+    dynamic parts nobody here controls -- a PC name, a folder path, an
+    error from the operating system: in plain mode any non-ASCII character
+    becomes ``?`` on screen instead of a broken glyph.  Only the screen is
+    affected; the audit log file always keeps the real text.
+    """
+    if not plain_console:
+        return text
+    return text.encode("ascii", "replace").decode("ascii")
+
+
+def clean_display_name(value: object) -> str | None:
+    """A name from config/state, safe to put on one console line, or None.
+
+    There is deliberately no built-in assistant name: this is a public,
+    open-source app, so without ``assistant_name`` in config.json (which
+    the installer may set) every message just says "your AI assistant".
+    """
+    if not isinstance(value, str):
+        return None
+    name = "".join(char for char in value if char.isprintable()).strip()
+    return name[:80] or None
+
+
+def write_pairing_code_file(path: Path, code: str) -> None:
+    """Write *only* ``code + newline`` to *path*, atomically.
+
+    This is how an installer learns the pairing code -- never by scraping
+    the console, which is exactly how a failed start once produced a
+    blank setup window.  Callers must call this only after the server has
+    bound successfully and only when a pairing code really exists, so the
+    file's existence means "listening, and this code works".
+
+    Atomic: a unique temp file in the same folder, then ``os.replace``, so
+    a reader sees either no file or the whole code, never half of it.
+    Mode 0600 is best-effort (``mkstemp`` already creates 0600 on POSIX;
+    Windows has no POSIX modes, and a chmod failure must not stop setup).
+    """
+    path = Path(path)
+    parent = path.parent if str(path.parent) else Path(".")
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=path.name + ".",
+                                    suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii", newline="\n") as handle:
+            handle.write(code + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:                        # before the rename, so it lands private
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass                    # best effort, notably on Windows
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 # --------------------------------------------------------------------------
@@ -1261,11 +1345,14 @@ def make_backend(fake: bool = False, platform_name: str | None = None,
 
 class Agent:
     def __init__(self, state_dir: Path, backend, allow_commands: bool = False,
-                 quiet: bool = False):
+                 quiet: bool = False, plain_console: bool = False):
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.backend = backend
         self.quiet = quiet
+        # English/ASCII screen only (legacy Windows console); see
+        # console_text().  Files and the HTTP API are unaffected.
+        self.plain_console = plain_console
         self._lock = threading.Lock()
 
         self.config = self._read_json(self.state_dir / "config.json")
@@ -1306,6 +1393,15 @@ class Agent:
     def paired(self) -> bool:
         return bool(self._state.get("token_sha256"))
 
+    @property
+    def assistant_name(self) -> str | None:
+        """The owner's name for their assistant, if the installer set one.
+
+        ``assistant_name`` in config.json; absent means every message says
+        "your AI assistant" / "আপনার AI সহকারী" -- no name is built in.
+        """
+        return clean_display_name(self.config.get("assistant_name"))
+
     def audit(self, action: str, peer: str, outcome: str = "ok", **detail):
         """One JSON line per action, on the owner's own PC.
 
@@ -1322,8 +1418,11 @@ class Agent:
                  f"from {peer} -> {outcome}")
 
     def say(self, message: str):
+        # Screen messages are written in English; in plain mode the
+        # dynamic parts (a Bengali folder name in an error, say) are also
+        # kept ASCII, while the audit log file keeps the real text.
         if not self.quiet:
-            print(message, flush=True)
+            print(console_text(message, self.plain_console), flush=True)
 
     def recent_log(self, lines: int) -> list[dict]:
         try:
@@ -1894,12 +1993,25 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
 class BridgeHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # POSIX: SO_REUSEADDR only skips TIME_WAIT; a port somebody is really
+    # listening on still refuses to bind.  Windows is different and
+    # dangerous: SO_REUSEADDR there can let a second program bind an
+    # address/port already in use, so "we started" could be a lie while
+    # another program answers.  On Windows we therefore ask for exclusive
+    # use instead (see server_bind), which makes a taken port a clean,
+    # visible failure -- the whole point of exit code 3.
+    allow_reuse_address = sys.platform != "win32"
 
     def __init__(self, host: str, port: int, agent: Agent):
         self.localhost_mode = check_bind_address(host)   # refuses anything else
         self.agent = agent
         super().__init__((host, port), BridgeHandler)
+
+    def server_bind(self):
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET,
+                                   socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def create_server(host: str, port: int, agent: Agent) -> BridgeHTTPServer:
@@ -1959,53 +2071,177 @@ def find_tailscale_ip() -> str | None:
 # --------------------------------------------------------------------------
 
 
-def print_banner(agent: Agent, host: str, port: int, pairing_code: str | None):
-    line = "=" * 68
-    print(line)
-    print(f"  Techseba Bridge agent {VERSION}")
-    print("  Your own door to your own PC, for your own AI assistant.")
-    print("  আপনার নিজের PC-তে আপনার নিজের সহকারীর দরজা — চাবি আপনার হাতেই।")
-    print(line)
-    print(f"  Listening on   : http://{host}:{port}")
-    if host in LOOPBACK_IPS:
-        print("                   (localhost only -- development mode)")
-    else:
-        print("                   (your Tailscale tailnet only, never the internet)")
-    print(f"  This PC        : {socket.gethostname()}  "
-          f"({agent.backend.name} backend, {agent.backend.session_type} session)")
-    print(f"  Can do         : {', '.join(agent.backend.capabilities() + ['files'])}")
-    print(f"  Commands       : {'ON -- the paired client can run shell commands' if agent.commands_enabled else 'off'}")
-    print(f"  Audit log      : {agent.audit_path}")
-    if agent.paused:
-        print("  PAUSED         : a PAUSED file is present, so actions are refused.")
-    for limitation in agent.backend.limitations:
-        print()
-        print("  PLEASE NOTE:")
-        for wrapped in textwrap.wrap(limitation, width=64):
-            print(f"    {wrapped}")
-    if agent.backend.session_type == "wayland":
-        print("    পুরো নিয়ন্ত্রণ চাইলে লগআউট করে লগইন পর্দার গিয়ার মেনু থেকে")
-        print('    "Ubuntu on Xorg" বেছে আবার ঢুকুন, তারপর agent আবার চালান।')
-    print()
-    if pairing_code:
-        print("  PAIRING CODE (give this to your assistant):")
-        print()
-        print(f"        {pairing_code}")
-        print()
-        print(f"  It works once, for {PAIRING_TTL_SECONDS // 60} minutes, "
-              f"with {PAIRING_MAX_ATTEMPTS} tries.")
-        print("  এই কোডটা আপনার সহকারীকে দিন। একবারই কাজ করবে।")
-    elif agent.paired:
-        print(f"  Already paired with: {agent._state.get('client_name') or 'a client'}")
-        print("  To pair a different client (and revoke this one), stop the")
-        print("  agent and start it again with  --pair")
-    print()
-    print("  TO STOP: press Ctrl+C, or simply close this window.")
-    print("  বন্ধ করতে: Ctrl+C চাপুন, অথবা এই জানালাটা বন্ধ করে দিন।")
-    print("  Access ends the moment this window closes. Nothing runs hidden.")
-    print(line)
-    print(flush=True)
+def bind_error_message(host: str, port: int, error: OSError,
+                       plain_console: bool = False) -> str:
+    """Why we did not start, and exactly what the owner can do.
 
+    Exit code 3 (EXIT_BIND_FAILED) goes with this.  The wording must never
+    sound like a warning on a running agent: nothing is listening, no
+    pairing code exists, and --code-file was not created.  That clarity is
+    the fix for a real first setup where another program already held the
+    port and the owner was told everything was done.
+    """
+    taken = error.errno in (errno.EADDRINUSE, 10048)   # 10048: Windows
+    if taken:
+        reason = (f"Port {port} is already in use on this PC.  Another "
+                  "program is using it -- quite possibly an earlier "
+                  "Techseba Bridge window that is still open.")
+    else:
+        reason = (f"Port {port} could not be listened on.  Another program "
+                  "may be using it, an earlier Techseba Bridge window may "
+                  "still be open, or the address may not be available on "
+                  "this PC any more.")
+    lines = [
+        "",
+        "  TECHSEBA BRIDGE HAS NOT STARTED.",
+        "",
+        f"  It could not listen on {host}:{port}.",
+    ]
+    lines += [f"  {wrapped}" for wrapped in textwrap.wrap(reason, width=64)]
+    lines += [
+        "",
+        "  What to do:",
+        "    1. Close the other Techseba Bridge window (or the program",
+        f"       using port {port}), then start this again.  Or:",
+        "    2. Start it on a different port, for example:",
+        f"           --port {port + 1 if port < 65535 else port - 1}",
+        "       and give that same port to the installer / your AI",
+        "       assistant, so both ends agree.",
+        "",
+        "  No pairing code was made, and nothing is running hidden.",
+    ]
+    if not plain_console:
+        lines += [
+            "",
+            f"  Techseba Bridge চালু হয়নি। {port} নম্বর port-টা সম্ভবত অন্য",
+            "  কোনো প্রোগ্রাম বা আগের খোলা জানালা দখল করে আছে।",
+            "  ওই জানালা/প্রোগ্রাম বন্ধ করে আবার চালান, অথবা অন্য port",
+            "  দিয়ে চালিয়ে installer / আপনার AI সহকারীকে সেই port-টাই দিন।",
+            "  কোনো pairing code তৈরি হয়নি, লুকিয়ে কিছু চলছেও না।",
+        ]
+    lines += ["", f"  Technical detail: {error}", ""]
+    return console_text("\n".join(lines), plain_console)
+
+
+def banner_text(agent: Agent, host: str, port: int,
+                pairing_code: str | None,
+                plain_console: bool | None = None) -> str:
+    """The console banner as text (so it can be tested, not just printed).
+
+    Default: English with the important lines in Bengali too.  Plain mode
+    (``--plain-console``, for the legacy Windows console, which breaks
+    Bengali conjuncts): clear English only, ASCII only.
+
+    No assistant name is built in.  ``assistant_name`` in config.json --
+    set by the installer when the owner gives one -- is used when present;
+    otherwise this says "your AI assistant" / "আপনার AI সহকারী".  A
+    non-ASCII name falls back to that wording in plain mode rather than
+    showing a row of question marks.
+    """
+    plain = agent.plain_console if plain_console is None else plain_console
+
+    def displayable(name: str | None) -> str | None:
+        return None if (plain and name and not name.isascii()) else name
+
+    assistant = displayable(agent.assistant_name)
+    who = assistant or "your AI assistant"
+    line, thin = "=" * 68, "-" * 68
+    out = [
+        line,
+        "",
+        "  TECHSEBA BRIDGE",
+        f"  A Techseba product by Md Imran Hossain   |   version {VERSION}",
+        "",
+        f"  Your own door to your own PC, for {who}.",
+    ]
+    if not plain:
+        out.append(
+            f"  আপনার নিজের PC-তে {assistant}-এর জন্য দরজা — চাবি আপনার হাতেই।"
+            if assistant else
+            "  আপনার নিজের PC-তে আপনার AI সহকারীর দরজা — চাবি আপনার হাতেই।")
+    out += [
+        "",
+        line,
+        "",
+        f"  Listening on : http://{host}:{port}",
+        ("                 (localhost only -- development mode)"
+         if host in LOOPBACK_IPS else
+         "                 (your Tailscale tailnet only, never the internet)"),
+        f"  This PC      : {socket.gethostname()}  "
+        f"({agent.backend.name} backend, {agent.backend.session_type} session)",
+        f"  Assistant    : {who}",
+        f"  Can do       : {', '.join(agent.backend.capabilities() + ['files'])}",
+        "  Commands     : " + (
+            "ON -- the paired client can run shell commands"
+            if agent.commands_enabled else "off"),
+        f"  Audit log    : {agent.audit_path}",
+    ]
+    if agent.paused:
+        out.append("  PAUSED       : a PAUSED file is present, so actions "
+                   "are refused.")
+    for limitation in agent.backend.limitations:
+        out += ["", "  PLEASE NOTE:"]
+        out += [f"    {wrapped}"
+                for wrapped in textwrap.wrap(limitation, width=64)]
+    if agent.backend.session_type == "wayland" and not plain:
+        out.append("    পুরো নিয়ন্ত্রণ চাইলে লগআউট করে লগইন পর্দার গিয়ার মেনু থেকে")
+        out.append('    "Ubuntu on Xorg" বেছে আবার ঢুকুন, তারপর agent আবার চালান।')
+    out.append("")
+    if pairing_code:
+        # A console cannot make the font bigger, so the code gets space,
+        # a box and nothing else on its lines -- readable from across the
+        # desk, and from a photo of the screen.
+        out += [
+            thin,
+            "",
+            f"  PAIRING CODE  --  give this to {who}:",
+            "",
+            "        +" + "-" * 34 + "+",
+            "        |" + " " * 34 + "|",
+            "        |" + pairing_code.center(34) + "|",
+            "        |" + " " * 34 + "|",
+            "        +" + "-" * 34 + "+",
+            "",
+            f"  It works once, for {PAIRING_TTL_SECONDS // 60} minutes, "
+            f"with {PAIRING_MAX_ATTEMPTS} tries.",
+        ]
+        if not plain:
+            out.append(
+                f"  এই কোডটা {assistant}-কে দিন। একবারই কাজ করবে।"
+                if assistant else
+                "  এই কোডটা আপনার AI সহকারীকে দিন। একবারই কাজ করবে।")
+    elif agent.paired:
+        paired_with = (displayable(clean_display_name(
+                           agent._state.get("client_name")))
+                       or assistant or "your AI assistant")
+        out += [
+            thin,
+            "",
+            f"  Already paired with: {paired_with}",
+            "  To pair a different client (and revoke this one), stop the",
+            "  agent and start it again with  --pair",
+        ]
+    out += [
+        "",
+        thin,
+        "",
+        "  TO STOP: press Ctrl+C, or simply close this window.",
+    ]
+    if not plain:
+        out.append("  বন্ধ করতে: Ctrl+C চাপুন, অথবা এই জানালাটা বন্ধ করে দিন।")
+    out += [
+        "  Access ends the moment this window closes. Nothing runs hidden.",
+        "",
+        line,
+        "",
+    ]
+    return console_text("\n".join(out), plain)
+
+
+def print_banner(agent: Agent, host: str, port: int, pairing_code: str | None,
+                 plain_console: bool | None = None):
+    print(banner_text(agent, host, port, pairing_code, plain_console),
+          flush=True)
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -2032,6 +2268,21 @@ def build_parser() -> argparse.ArgumentParser:
                         help="allow the paired client to run shell commands "
                              "for this run only (off by default; see "
                              "config.json to make it permanent)")
+    parser.add_argument("--code-file", type=Path, default=None, metavar="PATH",
+                        help="for installers: after the server has bound "
+                             "successfully, and only if a pairing code "
+                             "exists, write just that code plus a newline "
+                             "to PATH, atomically (0600 where the system "
+                             "supports it). If the port cannot be listened "
+                             "on, no file is created and the exit code is 3; "
+                             "with no pairing code, no file is created "
+                             "either. Never scrape the console for the code")
+    parser.add_argument("--plain-console", action="store_true",
+                        help="screen messages in clear English only, ASCII "
+                             "only (the legacy Windows console breaks "
+                             "Bengali conjuncts). Default: English with "
+                             "the important lines in Bengali too. The audit "
+                             "log file and the API are unaffected")
     parser.add_argument("--version", action="version",
                         version=f"techseba-bridge-agent {VERSION}")
     return parser
@@ -2062,8 +2313,9 @@ def main(argv: list[str] | None = None) -> int:
                   "so it is stopping.\n"
                   "Please install Tailscale, sign in, and make sure it shows "
                   "as connected -- then run this again.\n"
-                  "Tailscale চালু আছে কিনা দেখে আবার চালান।\n"
-                  "(For development on this machine only: --localhost)",
+                  + ("" if args.plain_console else
+                     "Tailscale চালু আছে কিনা দেখে আবার চালান।\n")
+                  + "(For development on this machine only: --localhost)",
                   file=sys.stderr)
             return 1
 
@@ -2072,22 +2324,65 @@ def main(argv: list[str] | None = None) -> int:
     except BackendUnavailable as error:
         # Missing tools, no desktop, unsupported system: say exactly what
         # to do and stop.  Never a silent fake desktop.
-        print(f"{error}\n", file=sys.stderr)
+        print(console_text(f"{error}\n", args.plain_console), file=sys.stderr)
         return 1
     agent = Agent(args.state_dir or default_state_dir(), backend,
-                  allow_commands=args.allow_commands)
+                  allow_commands=args.allow_commands,
+                  plain_console=args.plain_console)
+
+    if args.code_file is not None:
+        # A leftover file from an earlier run must never be mistaken for
+        # this run's code.  This path is the installer's own output file,
+        # which a successful start would replace anyway; after this, the
+        # file existing means exactly one thing -- we bound, and pairing
+        # is open with that code.
+        try:
+            args.code_file.unlink(missing_ok=True)
+        except OSError as error:
+            print(console_text(
+                "TECHSEBA BRIDGE HAS NOT STARTED.\n"
+                f"An old pairing code file could not be removed: "
+                f"{args.code_file}\nTechnical detail: {error}",
+                args.plain_console), file=sys.stderr)
+            return EXIT_CODE_FILE_FAILED
+
+    # Bind FIRST.  No pairing code is even made, and --code-file is not
+    # created, until this PC is really listening -- so a taken port can
+    # never look like a successful setup, and the code's 10 minutes start
+    # when it can actually be used.
+    try:
+        server = create_server(host, args.port, agent)
+    except OSError as error:
+        print(bind_error_message(host, args.port, error, args.plain_console),
+              file=sys.stderr)
+        return EXIT_BIND_FAILED
 
     pairing_code = None
     if args.pair or not agent.paired:
         pairing_code = agent.open_pairing()
 
-    try:
-        server = create_server(host, args.port, agent)
-    except OSError as error:
-        print(f"Could not listen on {host}:{args.port} -- {error}\n"
-              "Is Techseba Bridge already running in another window?",
-              file=sys.stderr)
-        return 1
+    if args.code_file is not None and pairing_code:
+        try:
+            write_pairing_code_file(args.code_file, pairing_code)
+        except OSError as error:
+            # The installer asked for the code this way and cannot have it.
+            # Stop and free the port so a retry is clean, instead of
+            # running on in a half-set-up state.  The code itself is never
+            # printed in this error.
+            server.server_close()
+            message = (
+                "TECHSEBA BRIDGE HAS NOT STARTED.\n"
+                f"The pairing code file could not be written: "
+                f"{args.code_file}\n"
+                "Check that the folder exists and this PC's user can write "
+                "to it, then start this again.\n")
+            if not args.plain_console:
+                message += ("Techseba Bridge চালু হয়নি — pairing code-এর ফাইলটা "
+                            "লেখা যায়নি। ফোল্ডারটা আছে কিনা ও লেখার অনুমতি "
+                            "আছে কিনা দেখে আবার চালান।\n")
+            print(console_text(message + f"Technical detail: {error}",
+                               args.plain_console), file=sys.stderr)
+            return EXIT_CODE_FILE_FAILED
 
     print_banner(agent, host, server.server_address[1], pairing_code)
     agent.audit("agent.start", "local", host=host, port=server.server_address[1],
@@ -2096,7 +2391,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
-        print("\nStopping. Access to this PC has ended. / বন্ধ হলো।")
+        print("\nStopping. Access to this PC has ended."
+              + ("" if args.plain_console else " / বন্ধ হলো।"))
     finally:
         agent.audit("agent.stop", "local")
         server.server_close()

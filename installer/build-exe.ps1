@@ -14,6 +14,13 @@
       That is a reputation problem, not a code problem, and the only real
       fixes are a code-signing certificate or time.  This project does not
       do antivirus evasion of any kind.
+    * Smart App Control is stricter still: a downloaded, unsigned .exe
+      (or even Install.bat) may simply be refused, with no "run anyway"
+      at all.  The guide's fix is the owner's own click - right-click the
+      ZIP, Properties, Unblock, extract again, Smart App Control left on.
+      Nothing in this project unblocks files for anybody, weakens Smart
+      App Control, or offers a paste-this-one-liner detour; a signing
+      certificate is the honest end of this problem.
     * The normal installer does not need this at all: it installs Python
       through winget and runs the plain, readable .py file, which anyone
       can open and check.  The .exe is only for people who would rather not
@@ -82,5 +89,7 @@ Write-Host 'Check it yourself before giving it to anyone:'
 Write-Host "    `"$exe`" --help"
 Write-Host "    `"$exe`" --localhost --fake      (demo on this PC only)"
 Write-Host ''
-Write-Host 'Remember: unsigned, so SmartScreen will warn on a downloaded copy.' -ForegroundColor Yellow
+Write-Host 'Remember: unsigned, so SmartScreen will warn on a downloaded copy,' -ForegroundColor Yellow
+Write-Host 'and Smart App Control may refuse it outright. The guide says to' -ForegroundColor Yellow
+Write-Host 'Unblock the ZIP itself and leave Smart App Control on.' -ForegroundColor Yellow
 Write-Host 'The plain .py plus the normal installer avoids that entirely.'

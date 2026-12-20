@@ -229,7 +229,7 @@ class TestPairingAndProfiles(ClientCase):
         self.assertEqual(data["devices"]["pc2"]["connection"], "direct")
         _, _, body = self.sent("/pair")[0]
         self.assertEqual(json.loads(body),
-                         {"code": "K7QX-4M2P", "client_name": "Ido"})
+                         {"code": "K7QX-4M2P", "client_name": "AI assistant"})
 
     def test_pairing_closed_is_explained(self):
         MockAgent.pairing_open = False

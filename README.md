@@ -42,22 +42,39 @@ forwarder — কিছুই হাতে সাজাতে হবে না�
 
 ## সেটআপ / Setup
 
+**Full step-by-step guide, Bengali first, no technical knowledge needed:
+[SETUP.md](SETUP.md)** — Tailscale account, the assistant's side, every box
+on the form, a taken port, pairing, Pause, and removing everything.
+
+No assistant is built into the app: the form asks, optionally, what yours is
+called (like Ido), and blank stays "your AI assistant" on every PC.
+
 ### Windows
-1. Double-click `installer/Install.bat`.
-2. One form (বাংলা + English): PC name, username, password, and your choices
-   (commands? auto-start? keep awake? — all off by default).
-3. Log in to Tailscale in Tailscale's own window, with the **same account**
+1. **Unblock the downloaded ZIP first** (right-click → Properties → tick
+   **Unblock** → OK), then extract it. Without this, Smart App Control may
+   block `Install.bat` — do not turn Smart App Control off. See SETUP.md.
+2. Double-click `installer/Install.bat`.
+3. One form (বাংলা + English): PC name, username, your assistant's name
+   (optional), password, and five boxes — no password / PIN or Microsoft
+   account, commands, auto-start, keep awake (all off by default), and
+   "I own this PC".
+4. Log in to Tailscale in Tailscale's own window, with the **same account**
    as your assistant's machine.
-4. The setup shows your Tailscale IP and a pairing code, with a Copy button.
-   Send those to your assistant.
+5. The final window shows your **Address (IP:port)** and a pairing code,
+   with a Copy button — only once the bridge is proven running. If another
+   program holds the usual port, setup says who and offers a free one.
+   Send the copied text to your assistant.
 
 Tailscale, Python, firewall rule (tailnet only), shortcuts — all automatic.
 
 ### Ubuntu
 1. Double-click `installer/Techseba-Bridge-Setup.desktop`, or run
    `bash installer/install-ubuntu.sh`.
-2. Same one form. Tailscale login link opens in your browser.
-3. IP + pairing code at the end, with Copy.
+2. Same one form, with four boxes (no PIN box: the password is the real
+   `sudo`). The Tailscale login link opens in your browser.
+3. **Address (IP:port)** + pairing code at the end, with Copy — a taken
+   port is caught the same way, and every shortcut and rule carries the
+   port that was actually chosen.
 
 **Wayland, honestly:** Wayland deliberately blocks other apps from clicking
 and typing. On Wayland you get screen/files/open, not input — we won't install
@@ -66,7 +83,7 @@ and everything works; no re-setup needed.
 
 ### Assistant side (Linux)
 ```bash
-python3 client/bridge.py pair pc2 100.101.102.103 K7QX-4M2P
+python3 client/bridge.py pair pc2 100.101.102.103:8765 K7QX-4M2P
 python3 client/bridge.py screenshot -o shot.png --max-width 1600
 python3 client/bridge.py click --from-image shot.png 412 288
 python3 client/bridge.py type "হ্যালো বন্ধু"

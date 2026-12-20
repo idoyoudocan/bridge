@@ -31,7 +31,7 @@ forwarder process just to reach your own PC.  In order of precedence:
    environment, retry through an HTTP CONNECT proxy derived from
    ``HTTPS_PROXY``: same host and credentials, port
    ``TECHSEBA_BRIDGE_PROXY_PORT`` if set, otherwise **3130** (the
-   tailnet-proxy port on Ido's VM).  Whichever route worked is
+   tailnet-proxy port in the VM setup this was built for).  Whichever route worked is
    remembered per device, so later commands try it first and only
    fall back if it stops working.  No forwarder process is involved;
    the CONNECT tunnel is opened by this client itself, per request.
@@ -163,31 +163,52 @@ def get_device(data: dict, name: str | None) -> tuple[str, dict]:
 # --------------------------------------------------------------------------
 
 def parse_host(value: str, default_port: int = DEFAULT_PORT) -> tuple[str, int]:
-    """Accept ``100.101.102.103``, ``host:8765``, ``http://host:8765/``."""
+    """Accept ``100.101.102.103``, ``host:8766``, ``http://host:8766/``.
+
+    A port written in the address is always the port used -- that is what
+    makes "the default port was taken, so the PC is on 8766 now" a working
+    address, not a silent fall back to 8765.  A bad port is a clear error
+    here, not a crash or a connection to somewhere else.
+    """
+    def checked(host: str, port: object) -> tuple[str, int]:
+        host = host.strip()
+        if not host:
+            raise BridgeError(f"Cannot understand address {value!r}: no host")
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            raise BridgeError(f"Cannot understand port in {value!r}") from None
+        if not 1 <= port <= 65535:
+            raise BridgeError(
+                f"Port {port} in {value!r} is not between 1 and 65535")
+        return host, port
+
     text = value.strip()
     if "://" in text:
         parsed = urllib.parse.urlsplit(text)
         if not parsed.hostname:
             raise BridgeError(f"Cannot understand address {value!r}")
-        return parsed.hostname, parsed.port or default_port
+        try:
+            port = parsed.port          # raises on ":banana" or ":99999"
+        except ValueError:
+            raise BridgeError(f"Cannot understand port in {value!r}") from None
+        return checked(parsed.hostname, default_port if port is None else port)
     text = text.rstrip("/")
     if text.startswith("["):  # [ipv6] or [ipv6]:port
         end = text.find("]")
         if end == -1:
             raise BridgeError(f"Cannot understand address {value!r}")
         host, rest = text[1:end], text[end + 1:]
-        port = int(rest[1:]) if rest.startswith(":") and rest[1:] else default_port
-        return host, port
+        if rest and not rest.startswith(":"):
+            raise BridgeError(f"Cannot understand address {value!r}")
+        return checked(host, rest[1:] if rest.startswith(":") and rest[1:]
+                       else default_port)
     if text.count(":") == 1:
         host, _, port_text = text.partition(":")
-        try:
-            return host, int(port_text)
-        except ValueError:
-            raise BridgeError(f"Cannot understand port in {value!r}") from None
+        return checked(host, port_text)
     if not text:
         raise BridgeError("Empty address")
-    return text, default_port
-
+    return checked(text, default_port)
 
 class Proxy:
     def __init__(self, host: str, port: int, username: str | None = None,
@@ -539,13 +560,70 @@ def coords(args, *pairs: tuple[float, float]) -> list[tuple[int, int]]:
 # Commands
 # --------------------------------------------------------------------------
 
+
+def not_bridge_message(host: str, port: int, detail: str) -> str:
+    return (
+        f"Something answered at {host}:{port}, but it is NOT Techseba "
+        f"Bridge. {detail}\n"
+        f"Most likely another program on that PC is using port {port}, "
+        "and Techseba Bridge itself never started (its window says so, "
+        "and it exits with code 3). Nothing was paired and no code was "
+        "sent.\n"
+        "What to do: close the program or old Bridge window holding that "
+        "port and start Techseba Bridge again -- or start it on a "
+        f"different port and use that same port here, e.g.  "
+        f"{host}:{port + 1 if port < 65535 else port - 1}"
+    )
+
+
+def verified_health(client: "Client", host: str, port: int) -> dict:
+    """GET /health, and insist the answer really is Techseba Bridge.
+
+    "Something is listening" is not success: on a real first setup the
+    default port belonged to another program.  Identity is the exact
+    health shape -- name ``techseba-bridge``, a version, and boolean
+    paired/pairing_open.  Another program's answer (wrong name, not JSON,
+    an HTTP error) becomes one clear message; its body is never dumped
+    back, since it is not ours to show.  A PC that cannot be reached at
+    all keeps its own, different explanation.
+    """
+    try:
+        health = client.get_json("/health", auth=False)
+    except BridgeError as exc:
+        text = str(exc)
+        if text.startswith("Cannot reach"):
+            raise
+        # Only the shape of the answer, never its body: that program is
+        # not ours, and its error text is not ours to repeat.
+        if text.startswith("PC said ") and ":" in text:
+            detail = (f"It answered /health with HTTP "
+                      f"{text[len('PC said '):].split(':', 1)[0]}.")
+        elif "not JSON" in text:
+            detail = "Its /health answer was not even JSON."
+        else:
+            detail = "Its /health answer was not Techseba Bridge's."
+        raise BridgeError(not_bridge_message(host, port, detail)) from None
+    if not isinstance(health, dict) or health.get("name") != "techseba-bridge":
+        name = health.get("name") if isinstance(health, dict) else None
+        said = (f"It calls itself {str(name)[:60]!r}."
+                if isinstance(name, str) and name else
+                "It did not identify itself as techseba-bridge.")
+        raise BridgeError(not_bridge_message(host, port, said))
+    if (not isinstance(health.get("version"), str)
+            or not isinstance(health.get("paired"), bool)
+            or not isinstance(health.get("pairing_open"), bool)):
+        raise BridgeError(not_bridge_message(
+            host, port, "It used the techseba-bridge name but its /health "
+                        "answer is missing the version / paired / "
+                        "pairing_open fields, so it is not a Techseba "
+                        "Bridge agent this client can trust."))
+    return health
+
+
 def cmd_pair(args) -> int:
     host, port = parse_host(args.host)
     client = make_client(args, {}, host=host, port=port)
-    health = client.get_json("/health", auth=False)
-    if health.get("name") != "techseba-bridge":
-        raise BridgeError(f"{host}:{port} answered, but it is not Techseba "
-                          f"Bridge (health: {health!r}). Check the IP and port.")
+    health = verified_health(client, host, port)
     if not health.get("pairing_open"):
         raise BridgeError(
             "The PC is reachable but pairing is not open. The code lasts "
@@ -634,8 +712,9 @@ def cmd_health(args) -> int:
     else:
         name, device, client = client_for(args)
         label = f"{name} ({device['host']}:{device.get('port', DEFAULT_PORT)})"
-    health = client.get_json("/health", auth=False)
-    print(f"{label}: reachable via {client.last_mode or 'direct'}")
+    health = verified_health(client, client.host, client.port)
+    print(f"{label}: Techseba Bridge {health['version']}, reachable via "
+          f"{client.last_mode or 'direct'}")
     print(json.dumps(health, indent=2, ensure_ascii=False))
     return 0
 
@@ -911,8 +990,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("host", help="Tailscale IP or name, optionally :port "
                                 "(default port 8765)")
     p.add_argument("code", help="one-time code shown on the PC, e.g. K7QX-4M2P")
-    p.add_argument("--client-name", default="Ido",
-                   help="name shown in the PC's log (default: Ido)")
+    # No assistant name is built in: the owner (or their assistant) may
+    # pass one, and without it the PC simply sees "AI assistant".
+    p.add_argument("--client-name", default="AI assistant",
+                   help="name shown in the PC's window and log "
+                        "(default: 'AI assistant')")
     p.add_argument("--no-default", action="store_true",
                    help="do not make this the default PC")
     p.set_defaults(func=cmd_pair)
