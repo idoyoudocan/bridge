@@ -102,7 +102,7 @@ PC-টা internet-এ খোলা নয়; আপনার Tailscale নে�
    নেটওয়ার্কে আছো? না থাকলে তোমার ব্যবস্থা অনুযায়ী যুক্ত হয়ে নাও, আমি
    কোড পাঠাচ্ছি।"*
 2. **Client** — এই একই প্রজেক্টেই আছে:
-   [github.com/idoyoudocan/techseba-bridge](https://github.com/idoyoudocan/techseba-bridge)
+   [github.com/idoyoudocan/bridge](https://github.com/idoyoudocan/bridge)
    এর `client/bridge.py`। Python 3.10 বা নতুন হলেই চলে, বাড়তি কিছু
    বসাতে হয় না। এটা সহকারী নিজেই নামিয়ে নেবে; আপনার PC-তে ওটা চালানোর
    দরকার নেই।
@@ -111,7 +111,7 @@ PC-টা internet-এ খোলা নয়; আপনার Tailscale নে�
 
 ## ধাপ ১ — নামিয়ে নিন
 
-1. যান [github.com/idoyoudocan/techseba-bridge](https://github.com/idoyoudocan/techseba-bridge)
+1. যান [github.com/idoyoudocan/bridge](https://github.com/idoyoudocan/bridge)
 2. সবুজ **Code** বোতাম → **Download ZIP**
 3. **Windows হলে: উপরের লাল বাক্সটা আগে করুন** — ZIP-এ right-click →
    Properties → **Unblock** টিক → OK।
@@ -617,7 +617,7 @@ This is the assistant's job, not yours — but know it, so you can ask:
    would be dishonest. Just ask yours: *"Are you on my Tailscale network?
    If not, join it your way — I am about to send you a code."*
 2. **The client** — in this same project:
-   [github.com/idoyoudocan/techseba-bridge](https://github.com/idoyoudocan/techseba-bridge),
+   [github.com/idoyoudocan/bridge](https://github.com/idoyoudocan/bridge),
    `client/bridge.py`. Python 3.10 or newer, nothing extra to install. The
    assistant downloads it itself; you never run it on your PC.
 3. When the assistant says it is ready, carry on. The code's 10 minutes
@@ -625,7 +625,7 @@ This is the assistant's job, not yours — but know it, so you can ask:
 
 ## Step 1 — Download
 
-1. Go to [github.com/idoyoudocan/techseba-bridge](https://github.com/idoyoudocan/techseba-bridge)
+1. Go to [github.com/idoyoudocan/bridge](https://github.com/idoyoudocan/bridge)
 2. Green **Code** button → **Download ZIP**
 3. **On Windows: the red box at the top first** — right-click the ZIP →
    Properties → tick **Unblock** → OK.

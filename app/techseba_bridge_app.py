@@ -100,9 +100,9 @@ except Exception:                      # pragma: no cover - no Tk installed
 VERSION = "0.4.2"
 NAME = "techseba-bridge"
 DEFAULT_PORT = 8765
-GITHUB_URL = "https://github.com/idoyoudocan/techseba-bridge"
+GITHUB_URL = "https://github.com/idoyoudocan/bridge"
 VERSION_URL = ("https://raw.githubusercontent.com/idoyoudocan/"
-               "techseba-bridge/main/VERSION")
+               "bridge/main/VERSION")
 TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
 # Windows, learned on the first real PC (0.4.0, 2026-12-20): this window
 # runs under pythonw.exe, which has no console, so every console program
